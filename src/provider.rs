@@ -41,7 +41,7 @@ impl Provider {
         }
     }
 
-    /// Nombre con el que se guarda la clave en Windows.
+    /// Nombre con el que se guardan la clave en Windows y los usos.
     pub fn key_name(self) -> &'static str {
         match self {
             Provider::OpenRouter => "openrouter",

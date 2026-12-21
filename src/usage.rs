@@ -1,4 +1,4 @@
-//! Recuento propio de peticiones y tokens, por proveedor y día (UTC).
+//! Recuento propio de peticiones y tokens, por servicio y día (UTC).
 
 use std::{
     collections::BTreeMap,
@@ -6,8 +6,6 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-
-use crate::provider::Provider;
 
 const KEPT_DAYS: u64 = 30;
 
@@ -18,7 +16,7 @@ pub struct Count {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct History(BTreeMap<Provider, BTreeMap<u64, Count>>);
+pub struct History(BTreeMap<String, BTreeMap<u64, Count>>);
 
 /// Días transcurridos desde 1970 en UTC, que es cuando reinicia OpenRouter.
 pub fn today() -> u64 {
@@ -28,8 +26,8 @@ pub fn today() -> u64 {
 }
 
 impl History {
-    pub fn add(&mut self, provider: Provider, today: u64, count: Count) {
-        let days = self.0.entry(provider).or_default();
+    pub fn add(&mut self, service: &str, today: u64, count: Count) {
+        let days = self.0.entry(service.to_owned()).or_default();
         days.retain(|day, _| day + KEPT_DAYS > today);
         let day = days.entry(today).or_default();
         day.requests += count.requests;
@@ -37,9 +35,9 @@ impl History {
     }
 
     /// Suma de los últimos `days` días, incluido hoy.
-    pub fn total(&self, provider: Provider, today: u64, days: u64) -> Count {
+    pub fn total(&self, service: &str, today: u64, days: u64) -> Count {
         let mut total = Count::default();
-        for (day, count) in self.0.get(&provider).into_iter().flatten() {
+        for (day, count) in self.0.get(service).into_iter().flatten() {
             if *day <= today && day + days > today {
                 total.requests += count.requests;
                 total.tokens += count.tokens;
@@ -61,18 +59,18 @@ mod tests {
         };
         let mut history = History::default();
         for day in [100, 124, 130, 130] {
-            history.add(Provider::Groq, day, one);
+            history.add("groq", day, one);
         }
-        assert_eq!(history.total(Provider::Groq, 130, 1).requests, 2);
-        assert_eq!(history.total(Provider::Groq, 130, 7).tokens, 30);
-        assert_eq!(history.total(Provider::Groq, 130, 365).requests, 3);
-        assert_eq!(history.total(Provider::Nvidia, 130, 7), Count::default());
+        assert_eq!(history.total("groq", 130, 1).requests, 2);
+        assert_eq!(history.total("groq", 130, 7).tokens, 30);
+        assert_eq!(history.total("groq", 130, 365).requests, 3);
+        assert_eq!(history.total("nvidia", 130, 7), Count::default());
     }
 
     #[test]
     fn survives_a_round_trip_to_disk_format() {
         let mut history = History::default();
-        history.add(Provider::OpenRouter, 5, Count::default());
+        history.add("openrouter", 5, Count::default());
         let text = serde_json::to_string(&history).unwrap();
         assert_eq!(serde_json::from_str::<History>(&text).unwrap(), history);
     }

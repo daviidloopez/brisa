@@ -6,8 +6,12 @@ use ratatui::{
     widgets::{Block, Clear, List, ListState, Paragraph, Tabs, Wrap},
 };
 
+use similar::{ChangeTag, TextDiff};
+
 use crate::{
     app::{Activity, App, KeyStatus, Tab},
+    bridge::{Change, Reply, Site},
+    editor::Editor,
     provider::{KeyInfo, Provider, Role},
     usage,
 };
@@ -35,6 +39,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Tab::Chat => draw_chat(frame, app, body),
         Tab::Usage => draw_usage(frame, app, body),
         Tab::Settings => draw_settings(frame, app, body),
+        Tab::Bridge => draw_bridge(frame, app, body),
     }
     if let Some(text) = &app.notice {
         let text = Paragraph::new(text.as_str()).wrap(Wrap { trim: true });
@@ -50,6 +55,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Tab::Settings => {
             "↑↓: elegir IA · Intro: guardar clave · Ctrl+D: borrar clave · Ctrl+C: salir"
         }
+        Tab::Bridge => match app.bridge.reply {
+            None => "Intro: copiar y abrir web · Ctrl+L: leer respuesta · Ctrl+O: cambiar web",
+            Some(Reply::Text(_)) => "↑↓: desplazar · Esc: cerrar",
+            Some(Reply::Changes(_)) => "Intro: guardar cambios · Esc: descartar · ↑↓: desplazar",
+        },
     };
     frame.render_widget(Paragraph::new(help).dark_gray(), footer);
 
@@ -59,12 +69,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 }
 
 fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
-    let width = usize::from(area.width.saturating_sub(2));
-    let (lines, row, column) = app.input.wrapped(width);
-    let visible = lines.len().min(MAX_INPUT_LINES);
-    let [history, input] =
-        Layout::vertical([Constraint::Min(0), Constraint::Length(visible as u16 + 2)]).areas(area);
-
+    let history = draw_input(frame, app, &app.input, area);
     let model = app.state.model.as_deref().unwrap_or("sin modelo");
     let title = format!(" {} · {model} ", app.state.provider.name());
     let block = Block::bordered().title(title);
@@ -77,6 +82,15 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
     let offset = u16::try_from(overflow - scroll).unwrap_or(u16::MAX);
     frame.render_widget(content.scroll((offset, 0)).block(block), history);
     app.scroll = scroll;
+}
+
+/// Dibuja la caja de texto abajo y devuelve el espacio que queda libre.
+fn draw_input(frame: &mut Frame, app: &App, editor: &Editor, area: Rect) -> Rect {
+    let width = usize::from(area.width.saturating_sub(2));
+    let (lines, row, column) = editor.wrapped(width);
+    let visible = lines.len().min(MAX_INPUT_LINES);
+    let [rest, input] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(visible as u16 + 2)]).areas(area);
 
     // Con textos largos se muestra la parte donde está el cursor.
     let first = (row + 1).saturating_sub(visible);
@@ -87,6 +101,79 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
     let inner = block.inner(input);
     frame.render_widget(Paragraph::new(text).block(block), input);
     set_cursor(frame, app, inner, row - first, column);
+    rest
+}
+
+fn draw_bridge(frame: &mut Frame, app: &mut App, area: Rect) {
+    let Some(reply) = &app.bridge.reply else {
+        let rest = draw_input(frame, app, &app.bridge.input, area);
+        let site = app.bridge.site.name();
+        let lines = vec![
+            Line::from(format!(
+                "Usa tu cuenta normal de {site}, sin clave ni coste."
+            )),
+            "".into(),
+            "1. Escribe la pregunta. Añade archivos con @ruta, por ejemplo @src/main.rs.".into(),
+            format!("2. Intro: Brisa lo copia todo y abre {site}. Pega con Ctrl+V y envía.").into(),
+            "3. Copia la respuesta, vuelve aquí y pulsa Ctrl+L para revisarla.".into(),
+            "".into(),
+            format!("Carpeta del proyecto: {}", app.project).into(),
+        ];
+        let block = Block::bordered().title(format!(" Puente · {site} "));
+        let content = Paragraph::new(lines).wrap(Wrap { trim: true });
+        frame.render_widget(content.block(block), rest);
+        return;
+    };
+    let (title, text) = match reply {
+        Reply::Text(text) => (" Respuesta (sin cambios en archivos) ", plain(text)),
+        Reply::Changes(changes) => (
+            " Cambios propuestos: aún no se ha guardado nada ",
+            diff(changes),
+        ),
+    };
+    let block = Block::bordered().title(title);
+    let inner = block.inner(area);
+    let content = Paragraph::new(text).wrap(Wrap { trim: false });
+    let overflow = content
+        .line_count(inner.width)
+        .saturating_sub(usize::from(inner.height));
+    let scroll = app.bridge.scroll.min(overflow);
+    let offset = u16::try_from(scroll).unwrap_or(u16::MAX);
+    frame.render_widget(content.scroll((offset, 0)).block(block), area);
+    app.bridge.scroll = scroll;
+}
+
+fn plain(text: &str) -> Text<'static> {
+    text.lines()
+        .map(|line| Line::from(line.replace('\t', "    ")))
+        .collect()
+}
+
+fn diff(changes: &[Change]) -> Text<'static> {
+    let mut text = Text::default();
+    for change in changes {
+        let kind = if change.old.is_some() {
+            "Modifica"
+        } else {
+            "Crea"
+        };
+        text.push_line(format!("{kind} {}", change.name).fg(ACCENT).bold());
+        let old = change.old.as_deref().unwrap_or_default();
+        let diff = TextDiff::from_lines(old, change.new.as_str());
+        for group in diff.grouped_ops(3) {
+            text.push_line("···".dark_gray());
+            for line in group.iter().flat_map(|op| diff.iter_changes(op)) {
+                let value = line.value().trim_end().replace('\t', "    ");
+                text.push_line(match line.tag() {
+                    ChangeTag::Delete => format!("- {value}").red(),
+                    ChangeTag::Insert => format!("+ {value}").green(),
+                    ChangeTag::Equal => format!("  {value}").into(),
+                });
+            }
+        }
+        text.push_line("");
+    }
+    text
 }
 
 fn set_cursor(frame: &mut Frame, app: &App, inner: Rect, row: usize, column: usize) {
@@ -145,7 +232,7 @@ fn draw_usage(frame: &mut Frame, app: &App, area: Rect) {
             (status, _) => lines.push(key_summary(status).into()),
         }
         for (label, days) in [("hoy", 1), ("7 días", 7)] {
-            let count = app.history.total(provider, today, days);
+            let count = app.history.total(provider.key_name(), today, days);
             lines.push(
                 format!(
                     "Contado por Brisa ({label}): {} peticiones, {} tokens",
@@ -157,6 +244,11 @@ fn draw_usage(frame: &mut Frame, app: &App, area: Rect) {
         }
         lines.push("".into());
     }
+    let sent = Site::ALL.map(|site| {
+        let total = |days| app.history.total(site.usage_name(), today, days).requests;
+        format!("{}: {} hoy, {} en 7 días", site.name(), total(1), total(7))
+    });
+    lines.push(format!("Puente (envíos) · {}", sent.join(" · ")).into());
     lines.push("Lo contado por Brisa es una estimación. Los días cambian a las 00:00 UTC.".into());
     let content = Paragraph::new(lines).wrap(Wrap { trim: true });
     frame.render_widget(content.block(Block::bordered().title(" Usos ")), area);
@@ -323,6 +415,7 @@ mod tests {
             (Tab::Chat, "Escribe tu pregunta"),
             (Tab::Usage, "Contado por Brisa (7 días)"),
             (Tab::Settings, "Protección contra pagos: activa"),
+            (Tab::Bridge, "Carpeta del proyecto"),
         ] {
             app.tab = tab;
             assert!(render(&mut app, 100, 24).contains(text));
@@ -338,6 +431,21 @@ mod tests {
         app.scroll = 10_000;
         assert!(render(&mut app, 60, 20).contains("línea 0."));
         assert!(app.scroll < 200);
+    }
+
+    #[test]
+    fn shows_the_proposed_changes() {
+        let mut app = app();
+        app.tab = Tab::Bridge;
+        app.bridge.reply = Some(Reply::Changes(vec![Change::sample(
+            "a.txt",
+            "uno\ndos\n",
+            "uno\ntres\n",
+        )]));
+        let screen = render(&mut app, 80, 20);
+        for text in ["Modifica a.txt", "- dos", "+ tres", "aún no se ha guardado"] {
+            assert!(screen.contains(text), "{text}");
+        }
     }
 
     #[test]

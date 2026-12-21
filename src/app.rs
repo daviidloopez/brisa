@@ -3,6 +3,7 @@ use std::time::Instant;
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::{
+    bridge::{Change, Reply, Site},
     editor::Editor,
     provider::{Failure, KeyInfo, Limits, Message, Model, Provider, Role, StreamEvent},
     store::State,
@@ -17,16 +18,18 @@ pub enum Tab {
     Chat,
     Usage,
     Settings,
+    Bridge,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 3] = [Tab::Chat, Tab::Usage, Tab::Settings];
+    pub const ALL: [Tab; 4] = [Tab::Chat, Tab::Usage, Tab::Settings, Tab::Bridge];
 
     pub fn title(self) -> &'static str {
         match self {
             Tab::Chat => "Chat",
             Tab::Usage => "Usos",
             Tab::Settings => "Ajustes",
+            Tab::Bridge => "Puente",
         }
     }
 
@@ -64,6 +67,9 @@ pub enum Msg {
         provider: Provider,
         event: StreamEvent,
     },
+    BridgeSent(Site, Result<(), String>),
+    BridgeReply(Result<Reply, String>),
+    BridgeApplied(Result<usize, String>),
 }
 
 /// Trabajo que la aplicación pide hacer fuera de la interfaz.
@@ -82,6 +88,18 @@ pub enum Command {
     Cancel,
     SaveState(State),
     SaveUsage,
+    BridgeSend(Site, String),
+    BridgeRead,
+    BridgeApply(Vec<Change>),
+}
+
+/// Pestaña del modo puente.
+#[derive(Default)]
+pub struct Bridge {
+    pub site: Site,
+    pub input: Editor,
+    pub reply: Option<Reply>,
+    pub scroll: usize,
 }
 
 pub struct Entry {
@@ -115,6 +133,9 @@ pub struct App {
     pub notice: Option<String>,
     /// Líneas desplazadas hacia arriba desde el final del chat.
     pub scroll: usize,
+    pub bridge: Bridge,
+    /// Carpeta del proyecto, para mostrarla.
+    pub project: String,
     pub history: History,
     pub groq_limits: Option<Limits>,
     /// Modelo que se ofrece cuando el actual no puede responder.
@@ -143,6 +164,8 @@ impl App {
             sent_at: None,
             notice: None,
             scroll: 0,
+            bridge: Bridge::default(),
+            project: String::new(),
             history,
             groq_limits: None,
             suggestion: None,
@@ -179,6 +202,7 @@ impl App {
             Msg::Pasted(c) => {
                 match self.tab {
                     Tab::Chat if self.picker.is_none() => self.input.insert(c),
+                    Tab::Bridge if self.bridge.reply.is_none() => self.bridge.input.insert(c),
                     _ => {}
                 }
                 vec![]
@@ -220,6 +244,30 @@ impl App {
                 provider,
                 event,
             } => self.handle_stream(id, provider, event),
+            Msg::BridgeSent(site, Ok(())) => {
+                self.notice = Some(format!(
+                    "Copiado. Pega en {} con Ctrl+V, copia su respuesta y vuelve para pulsar Ctrl+L.",
+                    site.name()
+                ));
+                vec![self.count(site.usage_name(), 1, 0)]
+            }
+            Msg::BridgeReply(Ok(reply)) => {
+                self.notice = None;
+                self.bridge.scroll = 0;
+                self.bridge.reply = Some(reply);
+                vec![]
+            }
+            Msg::BridgeApplied(Ok(files)) => {
+                self.bridge.input.take();
+                self.notice = Some(format!("Archivos guardados: {files}."));
+                vec![]
+            }
+            Msg::BridgeSent(_, Err(error))
+            | Msg::BridgeReply(Err(error))
+            | Msg::BridgeApplied(Err(error)) => {
+                self.notice = Some(error);
+                vec![]
+            }
         }
     }
 
@@ -237,12 +285,13 @@ impl App {
         match key.code {
             KeyCode::Tab => self.tab = self.tab.next(),
             KeyCode::BackTab => self.tab = self.tab.previous(),
-            KeyCode::F(number @ 1..=3) => self.tab = Tab::ALL[usize::from(number) - 1],
+            KeyCode::F(number @ 1..=4) => self.tab = Tab::ALL[usize::from(number) - 1],
             _ => {
                 return match self.tab {
                     Tab::Chat => self.handle_chat_key(key.code, control),
                     Tab::Usage => self.handle_usage_key(key.code),
                     Tab::Settings => self.handle_settings_key(key.code, control),
+                    Tab::Bridge => self.handle_bridge_key(key.code, control),
                 };
             }
         }
@@ -301,6 +350,40 @@ impl App {
                 return vec![self.save_state()];
             }
             _ => edit(&mut self.key_input, code, control),
+        }
+        vec![]
+    }
+
+    fn handle_bridge_key(&mut self, code: KeyCode, control: bool) -> Vec<Command> {
+        let bridge = &mut self.bridge;
+        if control && code == KeyCode::Char('l') {
+            return vec![Command::BridgeRead];
+        }
+        if bridge.reply.is_some() {
+            match code {
+                KeyCode::Up => bridge.scroll = bridge.scroll.saturating_sub(1),
+                KeyCode::Down => bridge.scroll += 1,
+                KeyCode::PageUp => bridge.scroll = bridge.scroll.saturating_sub(10),
+                KeyCode::PageDown => bridge.scroll += 10,
+                KeyCode::Esc => bridge.reply = None,
+                KeyCode::Enter => {
+                    if let Some(Reply::Changes(changes)) = bridge.reply.take() {
+                        return vec![Command::BridgeApply(changes)];
+                    }
+                }
+                _ => {}
+            }
+            return vec![];
+        }
+        match code {
+            KeyCode::Char('o') if control => bridge.site = bridge.site.other(),
+            KeyCode::Enter => {
+                let question = bridge.input.text().trim();
+                if !question.is_empty() {
+                    return vec![Command::BridgeSend(bridge.site, question.to_owned())];
+                }
+            }
+            _ => edit(&mut bridge.input, code, control),
         }
         vec![]
     }
@@ -444,15 +527,15 @@ impl App {
         provider == Provider::OpenRouter && self.state.lock.is_some()
     }
 
-    fn count(&mut self, provider: Provider, requests: u64, tokens: u64) -> Command {
+    fn count(&mut self, service: &str, requests: u64, tokens: u64) -> Command {
         let count = Count { requests, tokens };
-        self.history.add(provider, usage::today(), count);
+        self.history.add(service, usage::today(), count);
         Command::SaveUsage
     }
 
     fn handle_stream(&mut self, id: u64, provider: Provider, event: StreamEvent) -> Vec<Command> {
         match &event {
-            StreamEvent::Accepted => return vec![self.count(provider, 1, 0)],
+            StreamEvent::Accepted => return vec![self.count(provider.key_name(), 1, 0)],
             StreamEvent::Limits(limits) => {
                 self.groq_limits = Some(limits.clone());
                 return vec![];
@@ -461,7 +544,7 @@ impl App {
         }
         // El coste se vigila siempre, aunque la petición ya se haya detenido.
         if let StreamEvent::Usage(usage) = &event {
-            let mut commands = vec![self.count(provider, 0, usage.total_tokens)];
+            let mut commands = vec![self.count(provider.key_name(), 0, usage.total_tokens)];
             if provider == Provider::OpenRouter {
                 if usage.charged() > 0.0 {
                     commands.extend(self.lock(format!(
@@ -748,7 +831,7 @@ mod tests {
     fn tabs_wrap_and_function_keys_select() {
         let mut app = ready();
         press(&mut app, KeyCode::BackTab);
-        assert_eq!(app.tab, Tab::Settings);
+        assert_eq!(app.tab, Tab::Bridge);
         press(&mut app, KeyCode::Tab);
         assert_eq!(app.tab, Tab::Chat);
         press(&mut app, KeyCode::F(2));
@@ -976,13 +1059,50 @@ mod tests {
     }
 
     #[test]
+    fn bridge_sends_counts_and_keeps_the_question() {
+        let mut app = ready();
+        press(&mut app, KeyCode::F(4));
+        press_with(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
+        write(&mut app, "hola");
+        let sent = press(&mut app, KeyCode::Enter);
+        assert_eq!(sent, [Command::BridgeSend(Site::Qwen, "hola".into())]);
+        app.handle(Msg::BridgeSent(Site::Qwen, Ok(())));
+        let total = app.history.total("qwen-web", usage::today(), 1);
+        assert_eq!(total.requests, 1);
+        assert_eq!(app.bridge.input.text(), "hola");
+    }
+
+    #[test]
+    fn bridge_writes_only_after_accepting_changes() {
+        let mut app = ready();
+        press(&mut app, KeyCode::F(4));
+        let read = press_with(&mut app, KeyCode::Char('l'), KeyModifiers::CONTROL);
+        assert_eq!(read, [Command::BridgeRead]);
+        let changes = || Reply::Changes(vec![]);
+
+        assert!(app.handle(Msg::BridgeReply(Ok(changes()))).is_empty());
+        assert!(press(&mut app, KeyCode::Esc).is_empty());
+        assert!(app.bridge.reply.is_none());
+
+        app.handle(Msg::BridgeReply(Ok(changes())));
+        assert!(app.handle(Msg::Pasted('\n')).is_empty());
+        assert_eq!(
+            press(&mut app, KeyCode::Enter),
+            [Command::BridgeApply(vec![])]
+        );
+
+        app.handle(Msg::BridgeReply(Ok(Reply::Text("hola".into()))));
+        assert!(press(&mut app, KeyCode::Enter).is_empty());
+    }
+
+    #[test]
     fn counts_requests_and_tokens() {
         let mut app = ready();
         let id = ask(&mut app);
         stream(&mut app, id, StreamEvent::Accepted);
         let tokens = serde_json::from_value(json!({"total_tokens": 7, "cost": 0})).unwrap();
         stream(&mut app, id, StreamEvent::Usage(tokens));
-        let total = app.history.total(OPEN, usage::today(), 7);
+        let total = app.history.total(OPEN.key_name(), usage::today(), 7);
         assert_eq!((total.requests, total.tokens), (1, 7));
     }
 }

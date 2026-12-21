@@ -1,4 +1,5 @@
 mod app;
+mod bridge;
 mod editor;
 mod provider;
 mod store;
@@ -6,7 +7,8 @@ mod ui;
 mod usage;
 
 use std::{
-    io,
+    env, io,
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -27,17 +29,33 @@ use ratatui::{
 const STREAM_FRAME: Duration = Duration::from_millis(50);
 
 fn main() -> io::Result<()> {
+    let root = project_root()?;
     let mut terminal = ratatui::init();
-    let result = run(&mut terminal);
+    let result = run(&mut terminal, root);
     ratatui::restore();
     result
 }
 
+/// Carpeta indicada al abrir (`brisa C:\ruta`) o, si no, la actual.
+fn project_root() -> io::Result<PathBuf> {
+    let path = match env::args_os().nth(1) {
+        Some(argument) => PathBuf::from(argument),
+        None => env::current_dir()?,
+    };
+    let root = path.canonicalize()?;
+    if root.is_dir() {
+        Ok(root)
+    } else {
+        Err(io::Error::other("la ruta indicada no es una carpeta"))
+    }
+}
+
 /// Espera bloqueada a que haya algo que hacer: en reposo no consume CPU.
-fn run(terminal: &mut DefaultTerminal) -> io::Result<()> {
+fn run(terminal: &mut DefaultTerminal, root: PathBuf) -> io::Result<()> {
     let (sender, receiver) = mpsc::channel();
     let mut app = App::new(store::load_state(), store::load_usage());
-    let mut worker = Worker::new(sender.clone());
+    app.project = root.display().to_string().replace(r"\\?\", "");
+    let mut worker = Worker::new(sender.clone(), root);
     for provider in Provider::ALL {
         worker.run(Command::CheckKey(provider), &mut app);
     }
@@ -103,14 +121,16 @@ struct Worker {
     client: Arc<Client>,
     sender: Sender<Msg>,
     cancelled: Arc<AtomicBool>,
+    root: Arc<PathBuf>,
 }
 
 impl Worker {
-    fn new(sender: Sender<Msg>) -> Self {
+    fn new(sender: Sender<Msg>, root: PathBuf) -> Self {
         Self {
             client: Arc::new(Client::new()),
             sender,
             cancelled: Arc::default(),
+            root: Arc::new(root),
         }
     }
 
@@ -173,6 +193,33 @@ impl Worker {
                     app.notice = Some(format!("No se han podido guardar los ajustes: {error}"));
                 }
             }
+            Command::BridgeSend(site, question) => {
+                let root = Arc::clone(&self.root);
+                self.spawn(move |_, sender| {
+                    let result = bridge::build_prompt(&root, &question)
+                        .and_then(|prompt| {
+                            let mut clipboard =
+                                arboard::Clipboard::new().map_err(clipboard_error)?;
+                            clipboard.set_text(prompt).map_err(clipboard_error)
+                        })
+                        .and_then(|()| open_browser(site.url()));
+                    send(sender, Msg::BridgeSent(site, result));
+                });
+            }
+            Command::BridgeRead => {
+                let root = Arc::clone(&self.root);
+                self.spawn(move |_, sender| {
+                    let reply = arboard::Clipboard::new()
+                        .and_then(|mut clipboard| clipboard.get_text())
+                        .map_err(clipboard_error)
+                        .and_then(|text| bridge::read_reply(&root, &text));
+                    send(sender, Msg::BridgeReply(reply));
+                });
+            }
+            Command::BridgeApply(changes) => self.spawn(move |_, sender| {
+                let result = bridge::apply(&changes).map(|()| changes.len());
+                send(sender, Msg::BridgeApplied(result));
+            }),
             Command::SaveUsage => {
                 if let Err(error) = store::save_usage(&app.history) {
                     app.notice = Some(format!("No se han podido guardar los usos: {error}"));
@@ -180,6 +227,23 @@ impl Worker {
             }
         }
     }
+}
+
+fn clipboard_error(error: arboard::Error) -> String {
+    match error {
+        arboard::Error::ContentNotAvailable => {
+            "El portapapeles no tiene texto. Copia antes la respuesta.".into()
+        }
+        error => format!("No se puede usar el portapapeles: {error}"),
+    }
+}
+
+fn open_browser(url: &str) -> Result<(), String> {
+    std::process::Command::new("explorer.exe")
+        .arg(url)
+        .spawn()
+        .map(drop)
+        .map_err(|error| format!("Copiado, pero no se ha podido abrir {url}: {error}"))
 }
 
 fn require_key(provider: Provider) -> Result<String, String> {
