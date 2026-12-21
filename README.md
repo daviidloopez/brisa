@@ -2,7 +2,7 @@
 
 App de terminal ligera, escrita en Rust, para usar varias IAs gratuitas desde un mismo sitio.
 
-> En desarrollo. De momento solo existe la ventana con pestañas; todavía no se conecta a ninguna IA.
+> En desarrollo. De momento permite chatear con los modelos gratuitos de OpenRouter.
 
 ## Objetivos
 
@@ -13,7 +13,7 @@ App de terminal ligera, escrita en Rust, para usar varias IAs gratuitas desde un
 ## Fases
 
 - [x] 1. Proyecto base y ventana con pestañas
-- [ ] 2. OpenRouter: chat en directo, bloqueo de pagos y claves guardadas en Windows
+- [x] 2. OpenRouter: chat en directo, bloqueo de pagos y claves guardadas en Windows
 - [ ] 3. NVIDIA, Groq y pestaña de usos
 - [ ] 4. Modo puente para DeepSeek y Qwen
 - [ ] 5. Agente de código, siempre con permiso
@@ -27,9 +27,24 @@ Necesitas [Rust](https://rustup.rs).
 cargo run --release
 ```
 
+1. Crea una clave en [openrouter.ai/keys](https://openrouter.ai/keys), sin añadir saldo ni tarjeta.
+2. Pégala en la pestaña **Ajustes** (`F3`) y pulsa `Intro`. Se guarda en el Administrador de credenciales de Windows, nunca en archivos.
+3. Vuelve al chat (`F1`) y escribe.
+
 | Tecla | Acción |
 | --- | --- |
-| `Tab` / `→` | Pestaña siguiente |
-| `Mayús+Tab` / `←` | Pestaña anterior |
-| `1` `2` `3` | Ir a una pestaña |
-| `q` / `Ctrl+C` | Salir |
+| `Tab` / `Mayús+Tab` | Pestaña siguiente / anterior |
+| `F1` `F2` `F3` | Chat, Usos, Ajustes |
+| `Intro` | Enviar el mensaje |
+| `Esc` | Detener la respuesta |
+| `Ctrl+O` | Elegir modelo |
+| `Ctrl+N` | Chat nuevo |
+| `↑` `↓` `RePág` `AvPág` | Desplazar el chat |
+| `Ctrl+C` | Salir |
+
+## Protección contra pagos
+
+- Solo aparecen modelos `:free` cuyos precios constan todos como cero. Los datos dudosos cuentan como de pago.
+- El precio se vuelve a comprobar antes de cada mensaje, y cada petición lleva un precio máximo de cero.
+- Si una respuesta indica algún coste, o sube el gasto de la clave, OpenRouter queda bloqueado hasta que lo desbloquees en Ajustes.
+- La protección más fuerte es no tener saldo, tarjeta ni recarga automática en la cuenta.
