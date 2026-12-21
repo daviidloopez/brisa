@@ -1,0 +1,15 @@
+[package]
+name = "brisa"
+version = "0.1.0"
+edition = "2024"
+description = "App de terminal ligera para usar varias IAs gratuitas"
+repository = "https://github.com/daviidloopez/brisa"
+publish = false
+
+[dependencies]
+ratatui = "0.30.2"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
