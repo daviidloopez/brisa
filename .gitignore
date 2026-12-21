@@ -1,0 +1,10 @@
+/target
+
+# Claves y datos locales: nunca en el repositorio
+.env
+.env.*
+*.key
+*.pem
+
+# Configuración local de herramientas
+.claude/settings.local.json
