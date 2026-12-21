@@ -163,6 +163,15 @@ struct ApiError {
     code: Value,
     #[serde(default)]
     message: String,
+    #[serde(default)]
+    metadata: Value,
+}
+
+impl ApiError {
+    /// El fallo viene del proveedor del modelo, no de los límites de la cuenta.
+    fn is_from_provider(&self) -> bool {
+        self.metadata["provider_name"].is_string() || self.message == "Provider returned error"
+    }
 }
 
 pub struct Client {
@@ -344,12 +353,13 @@ fn check_status(response: Response<Body>) -> Result<Response<Body>, String> {
         .into_reader()
         .take(64 * 1024)
         .read_to_string(&mut body);
-    let message = serde_json::from_str::<ErrorBody>(&body)
-        .map(|body| body.error.message)
+    let (message, metadata) = serde_json::from_str::<ErrorBody>(&body)
+        .map(|body| (body.error.message, body.error.metadata))
         .unwrap_or_default();
     Err(describe_error(&ApiError {
         code: status.as_u16().into(),
         message,
+        metadata,
     }))
 }
 
@@ -360,6 +370,9 @@ fn describe_error(error: &ApiError) -> String {
         402 => "OpenRouter lo ha rechazado por falta de crédito; no se ha pagado nada",
         403 => "OpenRouter no permite esta petición",
         404 => "No hay ningún proveedor gratuito disponible para este modelo",
+        429 if error.is_from_provider() => {
+            "Este modelo está saturado ahora mismo; elige otro con Ctrl+O o reintenta en un rato"
+        }
         429 => "Límite gratuito alcanzado; espera un poco o elige otro modelo",
         _ => "OpenRouter ha devuelto un error",
     };
@@ -510,6 +523,19 @@ mod tests {
         assert!(
             matches!(&events[..], [StreamEvent::Failed(e)] if e.contains("[402]") && e.contains("Key limit"))
         );
+    }
+
+    #[test]
+    fn busy_provider_is_not_confused_with_the_account_limit() {
+        let describe = |error: Value| describe_error(&serde_json::from_value(error).unwrap());
+        for error in [
+            json!({"code": 429, "message": "Provider returned error"}),
+            json!({"code": 429, "message": "x", "metadata": {"provider_name": "Decart"}}),
+        ] {
+            assert!(describe(error).contains("saturado"));
+        }
+        let own_limit = json!({"code": 429, "message": "Rate limit exceeded: free-models-per-day"});
+        assert!(describe(own_limit).contains("Límite gratuito"));
     }
 
     #[test]
