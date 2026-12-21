@@ -14,6 +14,9 @@ use ureq::{
     tls::{RootCerts, TlsConfig, TlsProvider},
 };
 
+/// Los modelos gratuitos pueden tardar en arrancar, pero no indefinidamente.
+const FIRST_RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
@@ -457,9 +460,15 @@ impl Client {
             let response = self
                 .agent
                 .post(self.url(provider, "/chat/completions"))
+                .config()
+                .timeout_recv_response(Some(FIRST_RESPONSE_TIMEOUT))
+                .build()
                 .header("Authorization", format!("Bearer {key}"))
                 .send_json(chat_body(provider, model, messages))
-                .map_err(|error| network_error(provider, &error))?;
+                .map_err(|error| Failure {
+                    message: network_error(provider, &error),
+                    try_another: true,
+                })?;
             if let Some(limits) = read_limits(&response) {
                 emit(StreamEvent::Limits(limits));
             }
@@ -558,7 +567,11 @@ fn read_stream(
 }
 
 fn network_error(provider: Provider, error: &ureq::Error) -> String {
-    format!("No se pudo conectar con {}: {error}", provider.name())
+    let name = provider.name();
+    match error {
+        ureq::Error::Timeout(_) => format!("{name} ha tardado demasiado en responder."),
+        _ => format!("No se pudo conectar con {name}: {error}."),
+    }
 }
 
 fn unexpected(provider: Provider, error: &serde_json::Error) -> String {

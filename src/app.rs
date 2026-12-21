@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::{
@@ -109,6 +111,7 @@ pub struct App {
     pub input: Editor,
     pub entries: Vec<Entry>,
     pub activity: Activity,
+    pub sent_at: Option<Instant>,
     pub notice: Option<String>,
     /// Líneas desplazadas hacia arriba desde el final del chat.
     pub scroll: usize,
@@ -137,6 +140,7 @@ impl App {
             input: Editor::default(),
             entries: Vec::new(),
             activity: Activity::Idle,
+            sent_at: None,
             notice: None,
             scroll: 0,
             history,
@@ -405,6 +409,7 @@ impl App {
         self.push(Role::Assistant, String::new());
         self.request += 1;
         self.activity = Activity::Waiting;
+        self.sent_at = Some(Instant::now());
         self.notice = None;
         self.suggestion = None;
         self.scroll = 0;
@@ -426,7 +431,10 @@ impl App {
     fn cancel(&mut self) -> Vec<Command> {
         // Lo que aún llegue de esta petición se descartará por su número.
         self.request += 1;
-        self.finish_with_error("Respuesta detenida.".into());
+        self.finish_with_failure(Failure {
+            message: "Respuesta detenida.".into(),
+            try_another: true,
+        });
         let mut commands = vec![Command::Cancel];
         commands.extend(refresh_key(self.state.provider));
         commands
@@ -919,6 +927,16 @@ mod tests {
             &commands[1],
             Command::Send { provider: Provider::Groq, messages, .. } if messages.len() == 1
         ));
+    }
+
+    #[test]
+    fn stopping_a_silent_model_suggests_another() {
+        let mut app = ready();
+        add_groq(&mut app);
+        ask(&mut app);
+        press(&mut app, KeyCode::Esc);
+        assert!(app.notice.as_deref().unwrap().contains("g/1"));
+        assert_eq!(app.input.text(), "hola");
     }
 
     #[test]

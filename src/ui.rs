@@ -126,7 +126,8 @@ fn conversation(app: &App) -> Text<'_> {
         Activity::Thinking => "Pensando…",
         Activity::Writing => "Escribiendo…",
     };
-    text.push_line(status.dark_gray());
+    let seconds = app.sent_at.map_or(0, |sent| sent.elapsed().as_secs());
+    text.push_line(format!("{status} {seconds} s").dark_gray());
     text
 }
 

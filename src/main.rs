@@ -10,7 +10,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Sender},
+        mpsc::{self, RecvTimeoutError, Sender},
     },
     thread,
     time::Duration,
@@ -48,9 +48,16 @@ fn run(terminal: &mut DefaultTerminal) -> io::Result<()> {
         if app.is_busy() {
             thread::sleep(STREAM_FRAME);
         }
-        let Ok(first) = receiver.recv() else {
-            break;
+        let first = if app.is_busy() {
+            // Despierta cada segundo solo para actualizar el tiempo de espera.
+            match receiver.recv_timeout(Duration::from_secs(1)) {
+                Err(RecvTimeoutError::Timeout) => continue,
+                other => other.ok(),
+            }
+        } else {
+            receiver.recv().ok()
         };
+        let Some(first) = first else { break };
         // Agrupa todo lo pendiente en un solo redibujado.
         for msg in std::iter::once(first).chain(receiver.try_iter()) {
             for command in app.handle(msg) {
