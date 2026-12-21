@@ -2,8 +2,9 @@ use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModif
 
 use crate::{
     editor::Editor,
-    openrouter::{KeyInfo, Message, Model, Role, StreamEvent},
+    provider::{Failure, KeyInfo, Limits, Message, Model, Provider, Role, StreamEvent},
     store::State,
+    usage::{self, Count, History},
 };
 
 const PREFERRED_MODEL: &str = "z-ai/glm-5.3:free";
@@ -52,12 +53,13 @@ pub enum Msg {
     Input(Event),
     /// Carácter de control que forma parte de un texto pegado.
     Pasted(char),
-    Models(Result<Vec<Model>, String>),
-    Key(KeyStatus),
-    KeySaved(Result<KeyInfo, String>),
-    KeyDeleted(Result<(), String>),
+    Models(Provider, Result<Vec<Model>, String>),
+    Key(Provider, KeyStatus),
+    KeySaved(Provider, Result<KeyInfo, String>),
+    KeyDeleted(Provider, Result<(), String>),
     Stream {
         id: u64,
+        provider: Provider,
         event: StreamEvent,
     },
 }
@@ -65,17 +67,19 @@ pub enum Msg {
 /// Trabajo que la aplicación pide hacer fuera de la interfaz.
 #[derive(Debug, PartialEq)]
 pub enum Command {
-    LoadModels,
-    CheckKey,
-    SaveKey(String),
-    DeleteKey,
+    LoadModels(Provider),
+    CheckKey(Provider),
+    SaveKey(Provider, String),
+    DeleteKey(Provider),
     Send {
         id: u64,
+        provider: Provider,
         model: String,
         messages: Vec<Message>,
     },
     Cancel,
     SaveState(State),
+    SaveUsage,
 }
 
 pub struct Entry {
@@ -96,9 +100,11 @@ pub struct App {
     pub should_quit: bool,
     pub state: State,
     pub models: Vec<Model>,
-    pub models_error: Option<String>,
     pub picker: Option<usize>,
-    pub key: KeyStatus,
+    /// Estado de cada clave, en el orden de `Provider::ALL`.
+    pub keys: [KeyStatus; Provider::ALL.len()],
+    /// Proveedor elegido en la pestaña de ajustes.
+    pub settings_provider: Provider,
     pub key_input: Editor,
     pub input: Editor,
     pub entries: Vec<Entry>,
@@ -106,29 +112,37 @@ pub struct App {
     pub notice: Option<String>,
     /// Líneas desplazadas hacia arriba desde el final del chat.
     pub scroll: usize,
-    pub session_tokens: u64,
+    pub history: History,
+    pub groq_limits: Option<Limits>,
+    /// Modelo que se ofrece cuando el actual no puede responder.
+    suggestion: Option<(Provider, String)>,
+    /// Modelos que han fallado desde la última respuesta completa.
+    failed: Vec<(Provider, String)>,
     request: u64,
     /// Último gasto acumulado que comunicó OpenRouter para esta clave.
     known_usage: Option<f64>,
 }
 
 impl App {
-    pub fn new(state: State) -> Self {
+    pub fn new(state: State, history: History) -> Self {
         Self {
             tab: Tab::Chat,
             should_quit: false,
             state,
             models: Vec::new(),
-            models_error: None,
             picker: None,
-            key: KeyStatus::Checking,
+            keys: [const { KeyStatus::Checking }; Provider::ALL.len()],
+            settings_provider: Provider::default(),
             key_input: Editor::default(),
             input: Editor::default(),
             entries: Vec::new(),
             activity: Activity::Idle,
             notice: None,
             scroll: 0,
-            session_tokens: 0,
+            history,
+            groq_limits: None,
+            suggestion: None,
+            failed: Vec::new(),
             request: 0,
             known_usage: None,
         }
@@ -136,6 +150,19 @@ impl App {
 
     pub fn is_busy(&self) -> bool {
         self.activity != Activity::Idle
+    }
+
+    pub fn key(&self, provider: Provider) -> &KeyStatus {
+        &self.keys[provider.index()]
+    }
+
+    fn has_key(&self, provider: Provider) -> bool {
+        !matches!(self.key(provider), KeyStatus::Missing)
+    }
+
+    /// Modelos de los proveedores que tienen clave.
+    pub fn available_models(&self) -> impl Iterator<Item = &Model> {
+        self.models.iter().filter(|m| self.has_key(m.provider))
     }
 
     pub fn handle(&mut self, msg: Msg) -> Vec<Command> {
@@ -152,29 +179,43 @@ impl App {
                 }
                 vec![]
             }
-            Msg::Models(result) => self.models_loaded(result),
-            Msg::Key(status) => self.key_checked(status),
-            Msg::KeySaved(Ok(info)) => {
-                self.known_usage = Some(info.usage);
-                self.key = KeyStatus::Valid(info);
-                self.notice = Some("Clave comprobada y guardada en Windows.".into());
-                vec![]
+            Msg::Models(provider, result) => self.models_loaded(provider, result),
+            Msg::Key(provider, status) => self.key_checked(provider, status),
+            Msg::KeySaved(provider, Ok(info)) => {
+                if provider == Provider::OpenRouter {
+                    self.known_usage = Some(info.usage);
+                }
+                self.keys[provider.index()] = KeyStatus::Valid(info);
+                self.notice = Some(format!(
+                    "Clave de {} comprobada y guardada en Windows.",
+                    provider.name()
+                ));
+                vec![Command::LoadModels(provider)]
             }
-            Msg::KeySaved(Err(error)) => {
+            Msg::KeySaved(provider, Err(error)) => {
                 self.notice = Some(format!("La clave no se ha guardado. {error}"));
-                vec![Command::CheckKey]
+                vec![Command::CheckKey(provider)]
             }
-            Msg::KeyDeleted(Ok(())) => {
-                self.key = KeyStatus::Missing;
-                self.known_usage = None;
-                self.notice = Some("Clave borrada de este equipo.".into());
+            Msg::KeyDeleted(provider, Ok(())) => {
+                self.keys[provider.index()] = KeyStatus::Missing;
+                if provider == Provider::OpenRouter {
+                    self.known_usage = None;
+                }
+                self.notice = Some(format!(
+                    "Clave de {} borrada de este equipo.",
+                    provider.name()
+                ));
                 vec![]
             }
-            Msg::KeyDeleted(Err(error)) => {
+            Msg::KeyDeleted(_, Err(error)) => {
                 self.notice = Some(error);
                 vec![]
             }
-            Msg::Stream { id, event } => self.handle_stream(id, event),
+            Msg::Stream {
+                id,
+                provider,
+                event,
+            } => self.handle_stream(id, provider, event),
         }
     }
 
@@ -209,6 +250,7 @@ impl App {
         match code {
             KeyCode::Char('o') if control => return self.open_picker(),
             KeyCode::Char('n') if control => return self.new_conversation(),
+            KeyCode::Char('r') if control => return self.use_suggestion(),
             KeyCode::Esc if self.is_busy() => return self.cancel(),
             KeyCode::Enter => return self.send(),
             KeyCode::Up => self.scroll += 1,
@@ -222,22 +264,33 @@ impl App {
 
     fn handle_usage_key(&mut self, code: KeyCode) -> Vec<Command> {
         match code {
-            KeyCode::Char('r') => vec![Command::CheckKey],
+            KeyCode::Char('r') => Provider::ALL.map(Command::CheckKey).into(),
             _ => vec![],
         }
     }
 
     fn handle_settings_key(&mut self, code: KeyCode, control: bool) -> Vec<Command> {
+        let provider = self.settings_provider;
+        let last = Provider::ALL.len() - 1;
         match code {
+            KeyCode::Up | KeyCode::Down => {
+                let index = match code {
+                    KeyCode::Up => provider.index().saturating_sub(1),
+                    _ => (provider.index() + 1).min(last),
+                };
+                // Evita guardar por error la clave de uno en otro.
+                self.key_input.take();
+                self.settings_provider = Provider::ALL[index];
+            }
             KeyCode::Enter => {
                 let key = self.key_input.take().trim().to_owned();
                 if key.is_empty() {
                     return vec![];
                 }
                 self.notice = Some("Comprobando la clave…".into());
-                return vec![Command::SaveKey(key)];
+                return vec![Command::SaveKey(provider, key)];
             }
-            KeyCode::Char('d') if control => return vec![Command::DeleteKey],
+            KeyCode::Char('d') if control => return vec![Command::DeleteKey(provider)],
             KeyCode::Char('u') if control && self.state.lock.is_some() => {
                 self.state.lock = None;
                 self.notice = Some("OpenRouter desbloqueado.".into());
@@ -252,14 +305,22 @@ impl App {
         if self.is_busy() {
             return vec![];
         }
-        if self.models.is_empty() {
-            self.notice = Some("Cargando modelos gratuitos…".into());
-            return vec![Command::LoadModels];
+        if self.available_models().next().is_none() {
+            let pending: Vec<_> = Provider::ALL
+                .into_iter()
+                .filter(|provider| self.has_key(*provider))
+                .map(Command::LoadModels)
+                .collect();
+            self.notice = Some(if pending.is_empty() {
+                "Añade una clave en Ajustes (F3) para ver modelos.".into()
+            } else {
+                "Cargando modelos gratuitos…".into()
+            });
+            return pending;
         }
-        let current = self
-            .models
-            .iter()
-            .position(|model| Some(&model.id) == self.state.model.as_ref());
+        let current = self.available_models().position(|model| {
+            model.provider == self.state.provider && Some(&model.id) == self.state.model.as_ref()
+        });
         self.picker = Some(current.unwrap_or(0));
         vec![]
     }
@@ -270,16 +331,39 @@ impl App {
         };
         match code {
             KeyCode::Up => self.picker = Some(index.saturating_sub(1)),
-            KeyCode::Down => self.picker = Some((index + 1).min(self.models.len() - 1)),
+            KeyCode::Down => {
+                let last = self.available_models().count().saturating_sub(1);
+                self.picker = Some((index + 1).min(last));
+            }
             KeyCode::Esc => self.picker = None,
             KeyCode::Enter => {
                 self.picker = None;
-                self.state.model = Some(self.models[index].id.clone());
-                return vec![self.save_state()];
+                let chosen = self.available_models().nth(index);
+                if let Some((provider, id)) = chosen.map(|m| (m.provider, m.id.clone())) {
+                    return vec![self.select(provider, id)];
+                }
             }
             _ => {}
         }
         vec![]
+    }
+
+    fn select(&mut self, provider: Provider, model: String) -> Command {
+        self.state.provider = provider;
+        self.state.model = Some(model);
+        self.save_state()
+    }
+
+    fn use_suggestion(&mut self) -> Vec<Command> {
+        if self.is_busy() {
+            return vec![];
+        }
+        let Some((provider, model)) = self.suggestion.take() else {
+            return vec![];
+        };
+        let mut commands = vec![self.select(provider, model)];
+        commands.extend(self.send());
+        commands
     }
 
     fn new_conversation(&mut self) -> Vec<Command> {
@@ -298,12 +382,13 @@ impl App {
         if self.is_busy() || self.input.text().trim().is_empty() {
             return vec![];
         }
-        if self.state.lock.is_some() {
+        let provider = self.state.provider;
+        if self.is_locked(provider) {
             self.notice = Some("OpenRouter está bloqueado. Revisa Ajustes (F3).".into());
             return vec![];
         }
-        if matches!(self.key, KeyStatus::Missing) {
-            self.notice = Some("Falta la clave de OpenRouter. Añádela en Ajustes (F3).".into());
+        if !self.has_key(provider) {
+            self.notice = Some(missing_key(provider));
             return vec![];
         }
         let Some(model) = self.state.model.clone() else {
@@ -321,9 +406,11 @@ impl App {
         self.request += 1;
         self.activity = Activity::Waiting;
         self.notice = None;
+        self.suggestion = None;
         self.scroll = 0;
         vec![Command::Send {
             id: self.request,
+            provider,
             model,
             messages,
         }]
@@ -340,23 +427,44 @@ impl App {
         // Lo que aún llegue de esta petición se descartará por su número.
         self.request += 1;
         self.finish_with_error("Respuesta detenida.".into());
-        vec![Command::Cancel, Command::CheckKey]
+        let mut commands = vec![Command::Cancel];
+        commands.extend(refresh_key(self.state.provider));
+        commands
     }
 
-    fn handle_stream(&mut self, id: u64, event: StreamEvent) -> Vec<Command> {
+    fn is_locked(&self, provider: Provider) -> bool {
+        provider == Provider::OpenRouter && self.state.lock.is_some()
+    }
+
+    fn count(&mut self, provider: Provider, requests: u64, tokens: u64) -> Command {
+        let count = Count { requests, tokens };
+        self.history.add(provider, usage::today(), count);
+        Command::SaveUsage
+    }
+
+    fn handle_stream(&mut self, id: u64, provider: Provider, event: StreamEvent) -> Vec<Command> {
+        match &event {
+            StreamEvent::Accepted => return vec![self.count(provider, 1, 0)],
+            StreamEvent::Limits(limits) => {
+                self.groq_limits = Some(limits.clone());
+                return vec![];
+            }
+            _ => {}
+        }
         // El coste se vigila siempre, aunque la petición ya se haya detenido.
         if let StreamEvent::Usage(usage) = &event {
-            self.session_tokens += usage.total_tokens;
-            if usage.charged() > 0.0 {
-                return self.lock(format!(
-                    "Una respuesta ha indicado un coste de ${}",
-                    usage.charged()
-                ));
+            let mut commands = vec![self.count(provider, 0, usage.total_tokens)];
+            if provider == Provider::OpenRouter {
+                if usage.charged() > 0.0 {
+                    commands.extend(self.lock(format!(
+                        "Una respuesta ha indicado un coste de ${}",
+                        usage.charged()
+                    )));
+                } else if usage.cost.is_none() {
+                    self.notice = Some("OpenRouter no ha confirmado el coste.".into());
+                }
             }
-            if usage.cost.is_none() {
-                self.notice = Some("OpenRouter no ha confirmado el coste.".into());
-            }
-            return vec![];
+            return commands;
         }
         if id != self.request {
             return vec![];
@@ -384,18 +492,56 @@ impl App {
                     self.finish_with_error("El modelo no ha devuelto texto.".into());
                 } else {
                     self.activity = Activity::Idle;
+                    self.failed.clear();
                     if truncated && let Some(entry) = self.entries.last_mut() {
                         entry.note = Some("Respuesta cortada por el límite del modelo.".into());
                     }
                 }
-                vec![Command::CheckKey]
+                refresh_key(provider)
             }
-            StreamEvent::Failed(error) => {
-                self.finish_with_error(error);
-                vec![Command::CheckKey]
+            StreamEvent::Failed(failure) => {
+                self.finish_with_failure(failure);
+                refresh_key(provider)
             }
-            StreamEvent::Usage(_) => unreachable!("tratado arriba"),
+            StreamEvent::Accepted | StreamEvent::Limits(_) | StreamEvent::Usage(_) => {
+                unreachable!("tratado arriba")
+            }
         }
+    }
+
+    /// Si otro modelo gratuito puede responder, lo propone; nunca cambia solo.
+    fn finish_with_failure(&mut self, failure: Failure) {
+        let mut message = failure.message;
+        let unanswered = self
+            .entries
+            .last()
+            .is_some_and(|entry| entry.message.content.is_empty());
+        if failure.try_another && unanswered {
+            if let Some(model) = self.state.model.clone() {
+                self.failed.push((self.state.provider, model));
+            }
+            if let Some((provider, id, name)) = self.alternative() {
+                message = format!("{message} Ctrl+R: probar con {name} ({}).", provider.name());
+                self.suggestion = Some((provider, id));
+            }
+        }
+        self.finish_with_error(message);
+    }
+
+    /// Prefiere otro proveedor, porque los límites suelen ser por cuenta.
+    fn alternative(&self) -> Option<(Provider, String, String)> {
+        let usable = |model: &&Model| {
+            !self.is_locked(model.provider)
+                && !self
+                    .failed
+                    .iter()
+                    .any(|(provider, id)| *provider == model.provider && *id == model.id)
+        };
+        let model = self
+            .available_models()
+            .filter(usable)
+            .min_by_key(|model| model.provider == self.state.provider)?;
+        Some((model.provider, model.id.clone(), model.name.clone()))
     }
 
     /// Conserva lo ya escrito. Si no llegó nada, devuelve la pregunta a la
@@ -426,46 +572,79 @@ impl App {
         Command::SaveState(self.state.clone())
     }
 
-    fn models_loaded(&mut self, result: Result<Vec<Model>, String>) -> Vec<Command> {
-        match result {
-            Ok(models) => {
-                self.models = models;
-                self.models_error = None;
-                self.picker = None;
-            }
+    fn models_loaded(
+        &mut self,
+        provider: Provider,
+        result: Result<Vec<Model>, String>,
+    ) -> Vec<Command> {
+        let models = match result {
+            Ok(models) => models,
             Err(error) => {
-                self.notice = Some(error.clone());
-                self.models_error = Some(error);
+                self.notice = Some(error);
                 return vec![];
             }
-        }
-        let available = |id: &str| self.models.iter().any(|model| model.id == id);
-        if self.state.model.as_deref().is_some_and(available) {
+        };
+        self.picker = None;
+        let default = models
+            .iter()
+            .find(|model| model.id == PREFERRED_MODEL)
+            .or(models.first())
+            .map(|model| model.id.clone());
+        let selected = self.state.model.clone();
+        let still_there = models.iter().any(|m| Some(&m.id) == selected.as_ref());
+        self.models.retain(|model| model.provider != provider);
+        self.models.extend(models);
+        self.models.sort_by_key(|model| model.provider);
+
+        let is_current = self.state.provider == provider;
+        // Sin modelo, o con uno cuya clave falta, se adopta el recién llegado.
+        let needs_one = selected.is_none() || !self.has_key(self.state.provider);
+        if (is_current && still_there) || (!is_current && !needs_one) {
             return vec![];
         }
-        if let Some(old) = &self.state.model {
-            self.notice = Some(format!("{old} ya no es gratis. Revisa el modelo (Ctrl+O)."));
+        if let Some(old) = selected.filter(|_| is_current) {
+            self.notice = Some(format!(
+                "{old} ya no está disponible gratis. Revisa el modelo (Ctrl+O)."
+            ));
         }
-        self.state.model = if available(PREFERRED_MODEL) {
-            Some(PREFERRED_MODEL.into())
-        } else {
-            self.models.first().map(|model| model.id.clone())
-        };
+        self.state.provider = provider;
+        self.state.model = default;
         vec![self.save_state()]
     }
 
-    fn key_checked(&mut self, status: KeyStatus) -> Vec<Command> {
+    fn key_checked(&mut self, provider: Provider, status: KeyStatus) -> Vec<Command> {
         let usage = match &status {
             KeyStatus::Valid(info) => Some(info.usage),
             _ => None,
         };
-        self.key = status;
+        self.keys[provider.index()] = status;
         let Some(usage) = usage else { return vec![] };
-        let previous = self.known_usage.replace(usage);
-        if previous.is_some_and(|previous| usage > previous) {
-            return self.lock(format!("El gasto de la clave ha subido a ${usage}"));
+        let mut commands = vec![];
+        if !self.models.iter().any(|model| model.provider == provider) {
+            commands.push(Command::LoadModels(provider));
         }
-        vec![]
+        if provider == Provider::OpenRouter {
+            let previous = self.known_usage.replace(usage);
+            if previous.is_some_and(|previous| usage > previous) {
+                commands.extend(self.lock(format!("El gasto de la clave ha subido a ${usage}")));
+            }
+        }
+        commands
+    }
+}
+
+pub fn missing_key(provider: Provider) -> String {
+    format!(
+        "Falta la clave de {}. Añádela en Ajustes (F3).",
+        provider.name()
+    )
+}
+
+/// Solo OpenRouter informa del uso y del gasto al consultar la clave.
+fn refresh_key(provider: Provider) -> Vec<Command> {
+    match provider {
+        Provider::OpenRouter => vec![Command::CheckKey(provider)],
+        _ => vec![],
     }
 }
 
@@ -487,15 +666,40 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn model(id: &str) -> Model {
-        serde_json::from_value(json!({"id": id, "name": id})).unwrap()
+    const OPEN: Provider = Provider::OpenRouter;
+
+    fn model(provider: Provider, id: &str) -> Model {
+        Model {
+            provider,
+            id: id.into(),
+            name: id.into(),
+            context: None,
+        }
     }
 
     fn ready() -> App {
-        let mut app = App::new(State::default());
-        app.handle(Msg::Key(KeyStatus::Valid(KeyInfo::default())));
-        app.handle(Msg::Models(Ok(vec![model("a/b:free"), model("c/d:free")])));
+        let mut app = App::new(State::default(), History::default());
+        app.handle(Msg::Key(Provider::Nvidia, KeyStatus::Missing));
+        app.handle(Msg::Key(Provider::Groq, KeyStatus::Missing));
+        app.handle(Msg::Key(OPEN, KeyStatus::Valid(KeyInfo::default())));
+        let models = vec![model(OPEN, "a/b:free"), model(OPEN, "c/d:free")];
+        app.handle(Msg::Models(OPEN, Ok(models)));
         app
+    }
+
+    fn add_groq(app: &mut App) {
+        let saved = app.handle(Msg::KeySaved(Provider::Groq, Ok(KeyInfo::default())));
+        assert_eq!(saved, [Command::LoadModels(Provider::Groq)]);
+        let models = vec![model(Provider::Groq, "g/1")];
+        app.handle(Msg::Models(Provider::Groq, Ok(models)));
+    }
+
+    fn busy(app: &mut App, id: u64) -> Vec<Command> {
+        let failure = Failure {
+            message: "[429]".into(),
+            try_another: true,
+        };
+        stream(app, id, StreamEvent::Failed(failure))
     }
 
     fn press(app: &mut App, code: KeyCode) -> Vec<Command> {
@@ -521,7 +725,11 @@ mod tests {
     }
 
     fn stream(app: &mut App, id: u64, event: StreamEvent) -> Vec<Command> {
-        app.handle(Msg::Stream { id, event })
+        app.handle(Msg::Stream {
+            id,
+            provider: OPEN,
+            event,
+        })
     }
 
     fn usage(cost: f64) -> StreamEvent {
@@ -580,7 +788,7 @@ mod tests {
         stream(&mut app, id, StreamEvent::Text("nas".into()));
         assert!(app.is_busy());
         let commands = stream(&mut app, id, StreamEvent::Done { truncated: false });
-        assert_eq!(commands, [Command::CheckKey]);
+        assert_eq!(commands, [Command::CheckKey(OPEN)]);
 
         write(&mut app, "más");
         let Some(Command::Send { messages, .. }) = press(&mut app, KeyCode::Enter).pop() else {
@@ -594,7 +802,11 @@ mod tests {
     fn failure_without_text_returns_the_question() {
         let mut app = ready();
         let id = ask(&mut app);
-        stream(&mut app, id, StreamEvent::Failed("[429]".into()));
+        stream(
+            &mut app,
+            id,
+            StreamEvent::Failed(String::from("[429]").into()),
+        );
         assert!(app.entries.is_empty() && !app.is_busy());
         assert_eq!(app.input.text(), "hola");
         assert_eq!(app.notice.as_deref(), Some("[429]"));
@@ -618,7 +830,7 @@ mod tests {
         let id = ask(&mut app);
         stream(&mut app, id, StreamEvent::Text("a".into()));
         let commands = stream(&mut app, id, usage(0.000001));
-        assert_eq!(commands, [Command::SaveState(app.state.clone())]);
+        assert!(commands.contains(&Command::SaveState(app.state.clone())));
         stream(&mut app, id, StreamEvent::Done { truncated: false });
 
         write(&mut app, "otra");
@@ -632,7 +844,7 @@ mod tests {
     fn zero_cost_does_not_lock() {
         let mut app = ready();
         let id = ask(&mut app);
-        assert!(stream(&mut app, id, usage(0.0)).is_empty());
+        assert_eq!(stream(&mut app, id, usage(0.0)), [Command::SaveUsage]);
         assert!(app.state.lock.is_none());
     }
 
@@ -643,14 +855,14 @@ mod tests {
             usage: 0.5,
             ..KeyInfo::default()
         };
-        app.handle(Msg::Key(KeyStatus::Valid(info)));
+        app.handle(Msg::Key(OPEN, KeyStatus::Valid(info)));
         assert!(app.state.lock.is_some());
     }
 
     #[test]
     fn missing_key_blocks_sending() {
         let mut app = ready();
-        app.handle(Msg::Key(KeyStatus::Missing));
+        app.handle(Msg::Key(OPEN, KeyStatus::Missing));
         write(&mut app, "hola");
         assert!(press(&mut app, KeyCode::Enter).is_empty());
         assert_eq!(app.input.text(), "hola");
@@ -664,7 +876,7 @@ mod tests {
         press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.state.model.as_deref(), Some("c/d:free"));
-        app.handle(Msg::Models(Ok(vec![model("a/b:free")])));
+        app.handle(Msg::Models(OPEN, Ok(vec![model(OPEN, "a/b:free")])));
         assert_eq!(app.state.model.as_deref(), Some("a/b:free"));
         assert!(app.notice.is_some());
     }
@@ -676,8 +888,83 @@ mod tests {
         write(&mut app, " sk-1 ");
         assert_eq!(
             press(&mut app, KeyCode::Enter),
-            [Command::SaveKey("sk-1".into())]
+            [Command::SaveKey(OPEN, "sk-1".into())]
         );
         assert_eq!(app.key_input.text(), "");
+    }
+
+    #[test]
+    fn changing_provider_clears_a_half_written_key() {
+        let mut app = ready();
+        press(&mut app, KeyCode::F(3));
+        write(&mut app, "sk-1");
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.settings_provider, Provider::Nvidia);
+        assert!(press(&mut app, KeyCode::Enter).is_empty());
+    }
+
+    #[test]
+    fn suggests_another_provider_but_never_switches_alone() {
+        let mut app = ready();
+        add_groq(&mut app);
+        assert_eq!(app.state.provider, OPEN);
+        let id = ask(&mut app);
+        busy(&mut app, id);
+        assert_eq!(app.state.provider, OPEN);
+        assert!(app.notice.as_deref().unwrap().contains("Ctrl+R"));
+
+        let commands = press_with(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL);
+        assert_eq!(app.state.provider, Provider::Groq);
+        assert!(matches!(
+            &commands[1],
+            Command::Send { provider: Provider::Groq, messages, .. } if messages.len() == 1
+        ));
+    }
+
+    #[test]
+    fn stops_suggesting_when_everything_failed() {
+        let mut app = ready();
+        let id = ask(&mut app);
+        busy(&mut app, id);
+        let commands = press_with(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL);
+        let Some(Command::Send { id, .. }) = commands.last() else {
+            panic!("se esperaba un envío");
+        };
+        busy(&mut app, *id);
+        assert_eq!(app.notice.as_deref(), Some("[429]"));
+    }
+
+    #[test]
+    fn lock_only_affects_openrouter() {
+        let mut app = ready();
+        add_groq(&mut app);
+        app.state.lock = Some("coste".into());
+        write(&mut app, "hola");
+        assert!(press(&mut app, KeyCode::Enter).is_empty());
+        app.state.provider = Provider::Groq;
+        assert_eq!(press(&mut app, KeyCode::Enter).len(), 1);
+    }
+
+    #[test]
+    fn models_without_key_are_hidden_and_first_key_selects_one() {
+        let mut app = App::new(State::default(), History::default());
+        for provider in Provider::ALL {
+            app.handle(Msg::Key(provider, KeyStatus::Missing));
+        }
+        add_groq(&mut app);
+        assert_eq!(app.state.model.as_deref(), Some("g/1"));
+        app.handle(Msg::KeyDeleted(Provider::Groq, Ok(())));
+        assert_eq!(app.available_models().count(), 0);
+    }
+
+    #[test]
+    fn counts_requests_and_tokens() {
+        let mut app = ready();
+        let id = ask(&mut app);
+        stream(&mut app, id, StreamEvent::Accepted);
+        let tokens = serde_json::from_value(json!({"total_tokens": 7, "cost": 0})).unwrap();
+        stream(&mut app, id, StreamEvent::Usage(tokens));
+        let total = app.history.total(OPEN, usage::today(), 7);
+        assert_eq!((total.requests, total.tokens), (1, 7));
     }
 }

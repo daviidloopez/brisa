@@ -2,31 +2,32 @@ use std::{fs, io, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-const SERVICE: &str = "brisa";
-const OPENROUTER: &str = "openrouter";
+use crate::{provider::Provider, usage::History};
 
-fn entry() -> Result<keyring::Entry, String> {
-    keyring::Entry::new(SERVICE, OPENROUTER).map_err(key_error)
+const SERVICE: &str = "brisa";
+
+fn entry(provider: Provider) -> Result<keyring::Entry, String> {
+    keyring::Entry::new(SERVICE, provider.key_name()).map_err(key_error)
 }
 
 fn key_error(error: keyring::Error) -> String {
     format!("Error del Administrador de credenciales: {error}")
 }
 
-pub fn load_key() -> Result<Option<String>, String> {
-    match entry()?.get_password() {
+pub fn load_key(provider: Provider) -> Result<Option<String>, String> {
+    match entry(provider)?.get_password() {
         Ok(key) => Ok(Some(key)),
         Err(keyring::Error::NoEntry) => Ok(None),
         Err(error) => Err(key_error(error)),
     }
 }
 
-pub fn save_key(key: &str) -> Result<(), String> {
-    entry()?.set_password(key).map_err(key_error)
+pub fn save_key(provider: Provider, key: &str) -> Result<(), String> {
+    entry(provider)?.set_password(key).map_err(key_error)
 }
 
-pub fn delete_key() -> Result<(), String> {
-    match entry()?.delete_credential() {
+pub fn delete_key(provider: Provider) -> Result<(), String> {
+    match entry(provider)?.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
         Err(error) => Err(key_error(error)),
     }
@@ -35,21 +36,26 @@ pub fn delete_key() -> Result<(), String> {
 /// Ajustes que sobreviven al cierre. Nunca contiene claves.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct State {
+    #[serde(default)]
+    pub provider: Provider,
     pub model: Option<String>,
     /// Motivo por el que OpenRouter está bloqueado, si lo está.
     pub lock: Option<String>,
 }
 
-fn state_path() -> io::Result<PathBuf> {
+const STATE_FILE: &str = "state.json";
+const USAGE_FILE: &str = "usage.json";
+
+fn data_path(name: &str) -> io::Result<PathBuf> {
     let base = std::env::var_os("APPDATA")
         .ok_or_else(|| io::Error::other("no existe la variable APPDATA"))?;
-    Ok(PathBuf::from(base).join("brisa").join("state.json"))
+    Ok(PathBuf::from(base).join("brisa").join(name))
 }
 
 /// Si el archivo existe pero no se puede leer, arranca bloqueado: podría
 /// contener un bloqueo por coste.
 pub fn load_state() -> State {
-    let result = state_path().and_then(fs::read);
+    let result = data_path(STATE_FILE).and_then(fs::read);
     match result {
         Ok(bytes) => parse_state(&bytes),
         Err(error) if error.kind() == io::ErrorKind::NotFound => State::default(),
@@ -63,18 +69,35 @@ fn parse_state(bytes: &[u8]) -> State {
 
 fn unreadable(error: &dyn std::fmt::Display) -> State {
     State {
-        model: None,
         lock: Some(format!("No se pudo leer el estado guardado ({error})")),
+        ..State::default()
     }
 }
 
 pub fn save_state(state: &State) -> io::Result<()> {
-    let path = state_path()?;
+    write_json(STATE_FILE, state)
+}
+
+/// Es solo un recuento orientativo: si falta o está dañado, empieza de cero.
+pub fn load_usage() -> History {
+    data_path(USAGE_FILE)
+        .and_then(fs::read)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_usage(history: &History) -> io::Result<()> {
+    write_json(USAGE_FILE, history)
+}
+
+fn write_json(name: &str, value: &impl Serialize) -> io::Result<()> {
+    let path = data_path(name)?;
     if let Some(directory) = path.parent() {
         fs::create_dir_all(directory)?;
     }
     let temporary = path.with_extension("tmp");
-    fs::write(&temporary, serde_json::to_vec_pretty(state)?)?;
+    fs::write(&temporary, serde_json::to_vec_pretty(value)?)?;
     fs::rename(temporary, path)
 }
 
@@ -86,5 +109,12 @@ mod tests {
     fn damaged_state_starts_locked() {
         assert!(parse_state(b"{ roto").lock.is_some());
         assert!(parse_state(b"{}").lock.is_none());
+    }
+
+    #[test]
+    fn reads_the_state_saved_by_version_0_2() {
+        let state = parse_state(br#"{"model":"a/b:free","lock":null}"#);
+        assert_eq!(state.provider, Provider::OpenRouter);
+        assert_eq!(state.model.as_deref(), Some("a/b:free"));
     }
 }

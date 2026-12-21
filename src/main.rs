@@ -1,8 +1,9 @@
 mod app;
 mod editor;
-mod openrouter;
+mod provider;
 mod store;
 mod ui;
+mod usage;
 
 use std::{
     io,
@@ -16,7 +17,7 @@ use std::{
 };
 
 use app::{App, Command, KeyStatus, Msg};
-use openrouter::Client;
+use provider::{Client, KeyInfo, Provider, StreamEvent};
 use ratatui::{
     DefaultTerminal,
     crossterm::event::{self, Event, KeyCode, KeyEventKind},
@@ -35,10 +36,11 @@ fn main() -> io::Result<()> {
 /// Espera bloqueada a que haya algo que hacer: en reposo no consume CPU.
 fn run(terminal: &mut DefaultTerminal) -> io::Result<()> {
     let (sender, receiver) = mpsc::channel();
-    let mut app = App::new(store::load_state());
+    let mut app = App::new(store::load_state(), store::load_usage());
     let mut worker = Worker::new(sender.clone());
-    worker.run(Command::LoadModels, &mut app);
-    worker.run(Command::CheckKey, &mut app);
+    for provider in Provider::ALL {
+        worker.run(Command::CheckKey(provider), &mut app);
+    }
     thread::spawn(move || read_input(&sender));
 
     while !app.should_quit {
@@ -113,35 +115,49 @@ impl Worker {
 
     fn run(&mut self, command: Command, app: &mut App) {
         match command {
-            Command::LoadModels => self.spawn(|client, sender| {
-                send(sender, Msg::Models(client.free_models()));
+            Command::LoadModels(provider) => self.spawn(move |client, sender| {
+                let models =
+                    require_key(provider).and_then(|key| client.free_models(provider, &key));
+                send(sender, Msg::Models(provider, models));
             }),
-            Command::CheckKey => self.spawn(|client, sender| {
-                send(sender, Msg::Key(check_key(client)));
+            Command::CheckKey(provider) => self.spawn(move |client, sender| {
+                send(sender, Msg::Key(provider, check_key(client, provider)));
             }),
-            Command::SaveKey(key) => self.spawn(move |client, sender| {
-                let result = client
-                    .key_info(&key)
-                    .and_then(|info| store::save_key(&key).map(|()| info));
-                send(sender, Msg::KeySaved(result));
+            Command::SaveKey(provider, key) => self.spawn(move |client, sender| {
+                let result: Result<KeyInfo, String> = client
+                    .validate_new_key(provider, &key)
+                    .and_then(|info| store::save_key(provider, &key).map(|()| info));
+                send(sender, Msg::KeySaved(provider, result));
             }),
-            Command::DeleteKey => send(&self.sender, Msg::KeyDeleted(store::delete_key())),
+            Command::DeleteKey(provider) => {
+                let result = store::delete_key(provider);
+                send(&self.sender, Msg::KeyDeleted(provider, result));
+            }
             Command::Cancel => self.cancelled.store(true, Ordering::Relaxed),
             Command::Send {
                 id,
+                provider,
                 model,
                 messages,
             } => {
                 self.cancelled = Arc::default();
                 let cancelled = Arc::clone(&self.cancelled);
                 self.spawn(move |client, sender| {
-                    let emit = |event| send(sender, Msg::Stream { id, event });
-                    match store::load_key() {
-                        Ok(Some(key)) => client.chat(&key, &model, &messages, &cancelled, emit),
-                        Ok(None) => emit(openrouter::StreamEvent::Failed(
-                            "Falta la clave de OpenRouter. Añádela en Ajustes (F3).".into(),
-                        )),
-                        Err(error) => emit(openrouter::StreamEvent::Failed(error)),
+                    let emit = |event| {
+                        send(
+                            sender,
+                            Msg::Stream {
+                                id,
+                                provider,
+                                event,
+                            },
+                        )
+                    };
+                    match require_key(provider) {
+                        Ok(key) => {
+                            client.chat(provider, &key, &model, &messages, &cancelled, emit);
+                        }
+                        Err(error) => emit(StreamEvent::Failed(error.into())),
                     }
                 });
             }
@@ -150,13 +166,22 @@ impl Worker {
                     app.notice = Some(format!("No se han podido guardar los ajustes: {error}"));
                 }
             }
+            Command::SaveUsage => {
+                if let Err(error) = store::save_usage(&app.history) {
+                    app.notice = Some(format!("No se han podido guardar los usos: {error}"));
+                }
+            }
         }
     }
 }
 
-fn check_key(client: &Client) -> KeyStatus {
-    match store::load_key() {
-        Ok(Some(key)) => match client.key_info(&key) {
+fn require_key(provider: Provider) -> Result<String, String> {
+    store::load_key(provider)?.ok_or_else(|| app::missing_key(provider))
+}
+
+fn check_key(client: &Client, provider: Provider) -> KeyStatus {
+    match store::load_key(provider) {
+        Ok(Some(key)) => match client.key_info(provider, &key) {
             Ok(info) => KeyStatus::Valid(info),
             Err(error) => KeyStatus::Problem(error),
         },

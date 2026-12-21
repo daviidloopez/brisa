@@ -8,7 +8,8 @@ use ratatui::{
 
 use crate::{
     app::{Activity, App, KeyStatus, Tab},
-    openrouter::{KeyInfo, Role},
+    provider::{KeyInfo, Provider, Role},
+    usage,
 };
 
 const ACCENT: Color = Color::Cyan;
@@ -46,7 +47,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             "Intro: enviar · Ctrl+O: modelo · Ctrl+N: nuevo chat · ↑↓: desplazar · Ctrl+C: salir"
         }
         Tab::Usage => "r: actualizar · Tab: cambiar pestaña · Ctrl+C: salir",
-        Tab::Settings => "Intro: guardar clave · Ctrl+D: borrar clave · Ctrl+C: salir",
+        Tab::Settings => {
+            "↑↓: elegir IA · Intro: guardar clave · Ctrl+D: borrar clave · Ctrl+C: salir"
+        }
     };
     frame.render_widget(Paragraph::new(help).dark_gray(), footer);
 
@@ -63,7 +66,8 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
         Layout::vertical([Constraint::Min(0), Constraint::Length(visible as u16 + 2)]).areas(area);
 
     let model = app.state.model.as_deref().unwrap_or("sin modelo");
-    let block = Block::bordered().title(format!(" {model} "));
+    let title = format!(" {} · {model} ", app.state.provider.name());
+    let block = Block::bordered().title(title);
     let inner = block.inner(history);
     let content = Paragraph::new(conversation(app)).wrap(Wrap { trim: false });
     let overflow = content
@@ -95,9 +99,11 @@ fn set_cursor(frame: &mut Frame, app: &App, inner: Rect, row: usize, column: usi
 fn conversation(app: &App) -> Text<'_> {
     let mut text = Text::default();
     if app.entries.is_empty() {
-        text.push_line(match app.key {
-            KeyStatus::Missing => "Para empezar, añade tu clave de OpenRouter en Ajustes (F3).",
-            _ => "Escribe tu pregunta abajo y pulsa Intro.",
+        let no_keys = app.keys.iter().all(|k| matches!(k, KeyStatus::Missing));
+        text.push_line(if no_keys {
+            "Para empezar, añade la clave de alguna IA en Ajustes (F3)."
+        } else {
+            "Escribe tu pregunta abajo y pulsa Intro."
         });
         return text;
     }
@@ -125,16 +131,44 @@ fn conversation(app: &App) -> Text<'_> {
 }
 
 fn draw_usage(frame: &mut Frame, app: &App, area: Rect) {
-    let mut lines = vec![Line::from("OpenRouter".bold())];
-    match &app.key {
-        KeyStatus::Valid(info) => lines.extend(key_usage(info)),
-        status => lines.push(key_summary(status).into()),
+    let today = usage::today();
+    let mut lines: Vec<Line> = vec![];
+    for provider in Provider::ALL {
+        lines.push(provider.name().fg(ACCENT).bold().into());
+        match (app.key(provider), provider) {
+            (KeyStatus::Valid(info), Provider::OpenRouter) => lines.extend(key_usage(info)),
+            (KeyStatus::Valid(_), Provider::Groq) => lines.push(groq_usage(app).into()),
+            (KeyStatus::Valid(_), Provider::Nvidia) => {
+                lines.push("NVIDIA no informa del uso; su límite es por minuto.".into());
+            }
+            (status, _) => lines.push(key_summary(status).into()),
+        }
+        for (label, days) in [("hoy", 1), ("7 días", 7)] {
+            let count = app.history.total(provider, today, days);
+            lines.push(
+                format!(
+                    "Contado por Brisa ({label}): {} peticiones, {} tokens",
+                    count.requests, count.tokens
+                )
+                .dark_gray()
+                .into(),
+            );
+        }
+        lines.push("".into());
     }
-    lines.push(format!("Tokens desde que abriste Brisa: {}", app.session_tokens).into());
-    lines.push("".into());
-    lines.push("NVIDIA, Groq y el historial semanal llegarán en la fase 3.".into());
+    lines.push("Lo contado por Brisa es una estimación. Los días cambian a las 00:00 UTC.".into());
     let content = Paragraph::new(lines).wrap(Wrap { trim: true });
     frame.render_widget(content.block(Block::bordered().title(" Usos ")), area);
+}
+
+fn groq_usage(app: &App) -> String {
+    match &app.groq_limits {
+        Some(limits) => format!(
+            "Peticiones diarias: quedan {} de {}. Se recuperan en {}.",
+            limits.remaining, limits.limit, limits.reset
+        ),
+        None => "Verás el límite de Groq tras su primera respuesta.".into(),
+    }
 }
 
 fn key_usage(info: &KeyInfo) -> Vec<Line<'static>> {
@@ -160,16 +194,33 @@ fn key_summary(status: &KeyStatus) -> String {
         KeyStatus::Problem(error) => format!("No se ha podido comprobar la clave. {error}"),
         KeyStatus::Valid(info) => match info.limit {
             Some(limit) => format!("Clave guardada y válida. Límite de gasto: ${limit}."),
-            None => "Clave guardada y válida, sin límite de gasto propio.".into(),
+            None => "Clave guardada.".into(),
         },
     }
 }
 
 fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
-    let [input, info] = Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).areas(area);
+    let [providers, input, info] = Layout::vertical([
+        Constraint::Length(Provider::ALL.len() as u16 + 2),
+        Constraint::Length(3),
+        Constraint::Min(0),
+    ])
+    .areas(area);
+
+    let provider = app.settings_provider;
+    let items = Provider::ALL.map(|p| format!("{}: {}", p.name(), key_summary(app.key(p))));
+    let list = List::new(items)
+        .highlight_symbol("> ")
+        .highlight_style(Style::new().fg(ACCENT).bold())
+        .block(Block::bordered().title(" IAs "));
+    let mut state = ListState::default().with_selected(Some(provider.index()));
+    frame.render_stateful_widget(list, providers, &mut state);
 
     let block = Block::bordered()
-        .title(" Clave de OpenRouter: pégala y pulsa Intro ")
+        .title(format!(
+            " Clave de {}: pégala y pulsa Intro ",
+            provider.name()
+        ))
         .border_style(Style::new().fg(ACCENT));
     let inner = block.inner(input);
     let typed = app.key_input.text().chars().count();
@@ -178,38 +229,42 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
     set_cursor(frame, app, inner, 0, shown);
 
     let mut lines = vec![
-        Line::from(key_summary(&app.key)),
+        Line::from(format!("Consigue la clave en {}", provider.key_url())),
         "Se guarda en el Administrador de credenciales de Windows.".into(),
         "".into(),
     ];
     match &app.state.lock {
         Some(reason) => {
-            lines.push(Line::from(format!("BLOQUEADO: {reason}.").red().bold()));
+            lines.push(Line::from(
+                format!("OPENROUTER BLOQUEADO: {reason}.").red().bold(),
+            ));
             lines.push("Revisa tu cuenta en openrouter.ai/activity.".into());
             lines.push("Si todo está bien, pulsa Ctrl+U para desbloquear.".into());
         }
         None => lines.push("Protección contra pagos: activa.".green().into()),
     }
-    match &app.models_error {
-        Some(error) => lines.push(format!("Modelos no cargados: {error}").into()),
-        None => lines.push(format!("Modelos gratuitos disponibles: {}", app.models.len()).into()),
-    }
+    lines.push("NVIDIA y Groq no publican precios: no les añadas tarjeta.".into());
+    let models = app.available_models().count();
+    lines.push(format!("Modelos gratuitos disponibles: {models}").into());
     let content = Paragraph::new(lines).wrap(Wrap { trim: true });
     frame.render_widget(content.block(Block::bordered().title(" Estado ")), info);
 }
 
 fn draw_picker(frame: &mut Frame, app: &App) {
     let area = frame.area();
-    let height = (app.models.len() as u16 + 2).min(area.height.saturating_sub(2));
+    let height = (app.available_models().count() as u16 + 2).min(area.height.saturating_sub(2));
     let [area] = Layout::vertical([Constraint::Length(height)])
         .flex(Flex::Center)
         .areas(area);
     let [area] = Layout::horizontal([Constraint::Percentage(80)])
         .flex(Flex::Center)
         .areas(area);
-    let items = app.models.iter().map(|model| {
-        let context = model.context_length.unwrap_or(0) / 1000;
-        format!("{}  ·  contexto {context}k", model.name)
+    let items = app.available_models().map(|model| {
+        let name = format!("{:<10}  {}", model.provider.name(), model.name);
+        match model.context {
+            Some(context) => format!("{name}  ·  contexto {}k", context / 1000),
+            None => name,
+        }
     });
     let list = List::new(items)
         .highlight_symbol("> ")
@@ -225,8 +280,9 @@ mod tests {
     use super::*;
     use crate::{
         app::{Entry, Msg},
-        openrouter::Message,
+        provider::{Limits, Message, Model},
         store::State,
+        usage::History,
     };
     use ratatui::{Terminal, backend::TestBackend};
     use serde_json::json;
@@ -238,9 +294,14 @@ mod tests {
     }
 
     fn app() -> App {
-        let mut app = App::new(State::default());
-        let models = json!([{"id": "a/b:free", "name": "Modelo B", "context_length": 128000}]);
-        app.handle(Msg::Models(Ok(serde_json::from_value(models).unwrap())));
+        let mut app = App::new(State::default(), History::default());
+        let model = Model {
+            provider: Provider::OpenRouter,
+            id: "a/b:free".into(),
+            name: "Modelo B".into(),
+            context: Some(128_000),
+        };
+        app.handle(Msg::Models(Provider::OpenRouter, Ok(vec![model])));
         app
     }
 
@@ -259,11 +320,11 @@ mod tests {
         let mut app = app();
         for (tab, text) in [
             (Tab::Chat, "Escribe tu pregunta"),
-            (Tab::Usage, "Tokens desde"),
+            (Tab::Usage, "Contado por Brisa (7 días)"),
             (Tab::Settings, "Protección contra pagos: activa"),
         ] {
             app.tab = tab;
-            assert!(render(&mut app, 100, 20).contains(text));
+            assert!(render(&mut app, 100, 24).contains(text));
         }
     }
 
@@ -291,12 +352,19 @@ mod tests {
     fn shows_daily_requests_and_lock() {
         let mut app = app();
         let info = json!({"usage": 0, "free_model_daily_requests": {"used": 3, "limit": 50, "remaining": 47}});
-        app.key = KeyStatus::Valid(serde_json::from_value(info).unwrap());
+        app.keys[0] = KeyStatus::Valid(serde_json::from_value(info).unwrap());
+        app.keys[2] = KeyStatus::Valid(KeyInfo::default());
+        app.groq_limits = Some(Limits {
+            limit: 100,
+            remaining: 99,
+            reset: "14m24s".into(),
+        });
         app.tab = Tab::Usage;
-        assert!(render(&mut app, 100, 20).contains("3 de 50 (quedan 47)"));
+        let screen = render(&mut app, 100, 24);
+        assert!(screen.contains("3 de 50 (quedan 47)") && screen.contains("quedan 99 de 100"));
         app.state.lock = Some("coste".into());
         app.tab = Tab::Settings;
-        assert!(render(&mut app, 100, 20).contains("BLOQUEADO: coste"));
+        assert!(render(&mut app, 100, 24).contains("BLOQUEADO: coste"));
     }
 
     #[test]
