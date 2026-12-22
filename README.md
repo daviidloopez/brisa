@@ -18,13 +18,16 @@ App de terminal ligera, escrita en Rust, para usar varias IAs gratuitas desde un
 - [x] 4. Agente de código, siempre con permiso
 - [ ] 5. Medición de consumo y publicación del `.exe`
 
-## Probarla
+## Instalarla
 
-Necesitas [Rust](https://rustup.rs).
+1. Descarga `brisa.exe` de la [última versión](https://github.com/daviidloopez/brisa/releases/latest) (Windows de 64 bits).
+2. Abre una terminal en la carpeta de tu proyecto y ejecútalo: `C:\ruta\brisa.exe`. También puedes indicar la carpeta: `brisa.exe C:\ruta\proyecto`.
 
-```sh
-cargo run --release
-```
+El programa no está firmado, así que Windows o el antivirus pueden avisar la primera vez. Se compila en GitHub a partir de este código, y cada versión incluye su huella SHA-256.
+
+Para compilarla tú, con [Rust](https://rustup.rs): `cargo run --release`.
+
+## Primeros pasos
 
 1. Crea una clave, sin añadir saldo ni tarjeta, en una o varias: [OpenRouter](https://openrouter.ai/keys), [NVIDIA](https://build.nvidia.com) o [Groq](https://console.groq.com/keys).
 2. En la pestaña **Ajustes** (`F3`), elige la IA con `↑` `↓`, pega la clave y pulsa `Intro`. Se guarda en el Administrador de credenciales de Windows, nunca en archivos.
@@ -46,7 +49,7 @@ cargo run --release
 
 ## Modo agente
 
-Con `Ctrl+G`, la IA puede trabajar en la carpeta donde abriste Brisa, o en la que indiques: `cargo run --release -- C:\ruta\proyecto`.
+Con `Ctrl+G`, la IA puede trabajar en la carpeta donde abriste Brisa, o en la que indiques al abrirla.
 
 - **Sin preguntar:** listar, leer y buscar en los archivos del proyecto. Lo que lee se envía a la IA que hayas elegido.
 - **Con tu permiso, una a una:** cambiar archivos, ejecutar comandos de PowerShell y leer archivos que suelen tener secretos, como `.env`.

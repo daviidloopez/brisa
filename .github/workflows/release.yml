@@ -1,0 +1,31 @@
+name: Publicar
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      # Evita depender de las librerías de Visual C++ en el equipo de destino.
+      RUSTFLAGS: -C target-feature=+crt-static
+      GH_TOKEN: ${{ github.token }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Comprobar que la etiqueta coincide con la versión
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - name: Publicar brisa.exe
+        run: |
+          cd target/release
+          sha256sum brisa.exe > brisa.exe.sha256
+          gh release create "$GITHUB_REF_NAME" brisa.exe brisa.exe.sha256 \
+            --repo "$GITHUB_REPOSITORY" --title "Brisa $GITHUB_REF_NAME" --generate-notes
