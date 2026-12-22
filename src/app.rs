@@ -273,15 +273,23 @@ impl App {
         if self.picker.is_some() {
             return self.handle_picker_key(key.code);
         }
-        match key.code {
+        let code = match key.code {
+            // En muchos portátiles las teclas F dependen de Fn: Alt+número
+            // hace lo mismo.
+            KeyCode::Char(c @ '1'..='3') if key.modifiers == KeyModifiers::ALT => {
+                KeyCode::F(c as u8 - b'0')
+            }
+            code => code,
+        };
+        match code {
             KeyCode::Tab => self.tab = self.tab.next(),
             KeyCode::BackTab => self.tab = self.tab.previous(),
             KeyCode::F(number @ 1..=3) => self.tab = Tab::ALL[usize::from(number) - 1],
             _ => {
                 return match self.tab {
-                    Tab::Chat => self.handle_chat_key(key.code, control),
-                    Tab::Usage => self.handle_usage_key(key.code),
-                    Tab::Settings => self.handle_settings_key(key.code, control),
+                    Tab::Chat => self.handle_chat_key(code, control),
+                    Tab::Usage => self.handle_usage_key(code),
+                    Tab::Settings => self.handle_settings_key(code, control),
                 };
             }
         }
@@ -953,6 +961,24 @@ mod tests {
         assert_eq!(app.tab, Tab::Chat);
         press(&mut app, KeyCode::F(2));
         assert_eq!(app.tab, Tab::Usage);
+    }
+
+    #[test]
+    fn tabs_change_after_a_conversation_without_writing_numbers() {
+        let mut app = ready();
+        let id = ask(&mut app);
+        stream(&mut app, id, StreamEvent::Text("hola".into()));
+        stream(&mut app, id, StreamEvent::Done { truncated: false });
+        for (number, tab) in [('2', Tab::Usage), ('3', Tab::Settings), ('1', Tab::Chat)] {
+            press_with(&mut app, KeyCode::Char(number), KeyModifiers::ALT);
+            assert_eq!(app.tab, tab);
+            app.tab = Tab::Chat;
+            press(&mut app, KeyCode::F(number as u8 - b'0'));
+            assert_eq!(app.tab, tab);
+        }
+        assert_eq!(app.input.text(), "");
+        write(&mut app, "2");
+        assert_eq!(app.input.text(), "2");
     }
 
     #[test]

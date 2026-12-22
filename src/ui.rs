@@ -52,7 +52,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         }
         Tab::Chat if app.is_busy() => "Esc: detener · ↑↓: desplazar · Ctrl+C: salir",
         Tab::Chat => {
-            "Intro: enviar · Ctrl+G: modo agente · Ctrl+O: modelo · Ctrl+N: nuevo chat · Ctrl+C: salir"
+            "Intro: enviar · Tab o Alt+1/2/3: pestañas · Ctrl+G: agente · Ctrl+O: modelo · Ctrl+N: nuevo · Ctrl+C: salir"
         }
         Tab::Usage => "r: actualizar · Tab: cambiar pestaña · Ctrl+C: salir",
         Tab::Settings => {

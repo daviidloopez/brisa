@@ -33,7 +33,7 @@ cargo run --release
 | Tecla | Acción |
 | --- | --- |
 | `Tab` / `Mayús+Tab` | Pestaña siguiente / anterior |
-| `F1` `F2` `F3` | Chat, Usos, Ajustes |
+| `F1` `F2` `F3` o `Alt+1` `Alt+2` `Alt+3` | Chat, Usos, Ajustes |
 | `Intro` | Enviar el mensaje |
 | `Esc` | Detener la respuesta |
 | `Ctrl+O` | Elegir modelo |
