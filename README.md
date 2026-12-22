@@ -1,8 +1,12 @@
 # Brisa
 
-App de terminal ligera, escrita en Rust, para usar varias IAs gratuitas desde un mismo sitio.
+App de terminal ligera, escrita en Rust, para tener todas las IAs gratuitas desde un mismo sitio.
 
 > **Fase beta.** Ya se puede usar a diario, pero puede tener fallos y cambiar entre versiones. Permite chatear con modelos gratuitos de OpenRouter, NVIDIA y Groq, usar tu cuenta de ChatGPT con Codex, y trabajar en tus archivos con un agente.
+>
+> Claude Code no viene configurado porque lo utilizo como mi modelo principal y Brisa se mantiene como secundaria. Si quieres conectarlo, puedes hacerlo con el [prompt que se indica más abajo](#claude-code-con-tu-cuenta-de-claude).
+
+![Pantalla de inicio de Brisa](docs/inicio.png)
 
 ## Objetivos
 
@@ -75,6 +79,67 @@ Funciona también con el plan gratuito, que tiene menos cupo. No necesita clave:
 
 Brisa habla con el programa oficial y no lee tu sesión. Lo abre al preguntar y lo cierra al terminar; mientras tanto, Codex usa su propia memoria (unos 90 MB). Se bloquea si Codex está configurado con una clave de pago o si la cuenta tiene créditos que podrían gastarse.
 
+## Claude Code con tu cuenta de Claude
+
+No viene incluido, pero puedes añadirlo a tu copia. Necesitas [Rust](https://rustup.rs) y [Claude Code](https://claude.com/claude-code) con la sesión iniciada.
+
+1. Clona este repositorio y abre Claude Code dentro de la carpeta.
+2. Pega el prompt de abajo.
+3. Compila tu versión con `cargo run --release`.
+
+Gasta del límite de tu plan de Claude. Hazlo solo para ti y con tu propia cuenta: Anthropic [no permite](https://code.claude.com/docs/en/legal-and-compliance) que una app ofrezca a otras personas iniciar sesión con Claude ni que use sus planes en su nombre.
+
+### Prompt para añadirlo
+
+```text
+Añade Claude Code como proveedor en esta copia personal de Brisa, usando mi propia
+cuenta a través del programa oficial `claude` que ya tengo instalado.
+
+Antes de programar:
+- Lee README.md, src/codex.rs (es el modelo a seguir: abre un programa oficial, le
+  pregunta y lo cierra), src/provider.rs, src/app.rs, src/main.rs y src/ui.rs.
+- Comprueba las opciones reales con `claude --help` y la documentación actual de
+  code.claude.com/docs (modo headless, referencia de la CLI y página legal). No te fíes
+  de tu memoria. Si las normas ya no permiten este uso, para y dímelo.
+- Enséñame un plan corto y espera mi visto bueno.
+
+Cuenta y pagos:
+- Ejecuta siempre el programa oficial `claude` con -p. No leas, copies ni guardes mis
+  credenciales o tokens, no implementes un inicio de sesión y no llames a la API
+  directamente.
+- Antes de cada uso, comprueba con `claude auth status` que la sesión es la de mi plan
+  de claude.ai. Si usa una clave de API u otro método de pago por uso, bloquéalo y
+  explícalo. Quita ANTHROPIC_API_KEY y variables parecidas del entorno del proceso.
+
+Chat:
+- Crea src/claude.rs y añade el proveedor "Claude Code" a /model, Ajustes y Usos.
+- Usa la salida stream-json para mostrar la respuesta según llega, pasa la conversación
+  por la entrada estándar y no guardes sesiones en disco.
+- En el chat normal, desactiva todas sus herramientas y los servidores MCP, y ejecútalo
+  en una carpeta vacía, como hace Codex.
+- Ábrelo solo para responder y ciérralo al terminar o al pulsar Esc, junto con los
+  procesos que haya abierto. En reposo no debe quedar nada en marcha.
+- Si se alcanza el límite del plan, muestra el error con claridad. En Usos cuenta
+  peticiones y tokens, marcados como estimación.
+
+Modo agente:
+- Cada cambio de archivo y cada comando debe pasar por la pantalla de permisos de Brisa,
+  con Rechazar marcado por defecto, y los archivos no pueden salir del proyecto ni tocar
+  .git. Usa para ello solo un mecanismo documentado, como --permission-prompt-tool.
+- Nunca uses bypassPermissions, --dangerously-skip-permissions ni permisos automáticos
+  para escribir o ejecutar.
+- Si no consigues que se respeten los permisos en una prueba real, deja Claude solo para
+  chatear y dímelo.
+
+Al terminar:
+- Añade pruebas con respuestas simuladas, como las de src/codex.rs, y pasa
+  `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` y `cargo test`.
+- Haz una prueba real corta en una carpeta temporal: rechaza un cambio, acepta otro y
+  comprueba que se respeta.
+- No subas nada a GitHub ni publiques un .exe. Resume qué has cambiado, qué has probado
+  de verdad y qué no.
+```
+
 ## Protección contra pagos
 
 - En OpenRouter solo aparecen modelos `:free` cuyos precios constan todos como cero. Los datos dudosos cuentan como de pago.
@@ -88,7 +153,7 @@ Brisa habla con el programa oficial y no lee tu sesión. Lo abre al preguntar y 
 
 - **NVIDIA** a veces acepta la clave pero no llega a responder. Es un problema del que [informan más usuarios](https://forums.developer.nvidia.com/t/free-personal-account-v1-models-works-but-v1-chat-completions-hangs-indefinitely-request-to-enable-public-api-endpoints/393229) de su servicio. Tras 60 segundos, Brisa se rinde y propone otro modelo.
 - Los modelos gratuitos de OpenRouter se saturan a ratos y su lista cambia sin aviso.
-- El antivirus puede retener cada versión nueva unas horas para analizarla.
+- El antivirus puede retener cada versión para analizarla.
 
 ## Créditos
 
