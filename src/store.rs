@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     chats::{Chat, Summary},
-    provider::Provider,
+    provider::{Model, Provider},
     usage::History,
 };
 
@@ -45,6 +45,9 @@ pub struct State {
     pub model: Option<String>,
     /// Motivo por el que OpenRouter está bloqueado, si lo está.
     pub lock: Option<String>,
+    /// Últimos modelos vistos en Codex, para no abrirlo solo por la lista.
+    #[serde(default)]
+    pub codex_models: Vec<Model>,
 }
 
 const STATE_FILE: &str = "state.json";

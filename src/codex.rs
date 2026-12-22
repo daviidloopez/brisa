@@ -20,12 +20,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    provider::{Failure, KeyInfo, Message, Role, StreamEvent, Usage},
+    provider::{Failure, KeyInfo, Message, Model, Provider, Role, StreamEvent, Usage},
     tools,
 };
 
-/// Brisa usa siempre el modelo que Codex recomienda para la cuenta.
-pub const MODEL: &str = "codex-recomendado";
+/// Lo que guardaban las versiones que no dejaban elegir: el recomendado.
+pub const OLD_MODEL: &str = "codex-recomendado";
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(45);
 const POLL: Duration = Duration::from_millis(100);
@@ -107,6 +107,17 @@ pub enum Approval {
     Patch(Vec<FileDiff>),
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListedModel {
+    model: String,
+    display_name: String,
+    #[serde(default)]
+    hidden: bool,
+    #[serde(default)]
+    is_default: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct FileDiff {
     pub path: String,
@@ -158,6 +169,7 @@ fn is_inside(root: &Path, path: &str) -> bool {
 }
 
 pub struct Request<'a> {
+    pub model: &'a str,
     pub messages: &'a [Message],
     /// Carpeta en la que puede trabajar, o `None` si solo es una charla.
     pub project: Option<&'a Path>,
@@ -167,6 +179,15 @@ pub struct Request<'a> {
 enum Stop {
     Cancelled,
     Failed(Failure),
+}
+
+impl Stop {
+    fn into_message(self) -> String {
+        match self {
+            Stop::Failed(failure) => failure.message,
+            Stop::Cancelled => String::new(),
+        }
+    }
 }
 
 impl From<String> for Stop {
@@ -184,10 +205,17 @@ pub fn is_installed() -> bool {
 pub fn status() -> Result<KeyInfo, String> {
     let (mut session, _process) = open(&env::temp_dir())?;
     let never = AtomicBool::new(false);
-    session.connect(&never).map_err(|stop| match stop {
-        Stop::Failed(failure) => failure.message,
-        Stop::Cancelled => String::new(),
-    })
+    session.connect(&never).map_err(Stop::into_message)
+}
+
+/// Modelos que Codex ofrece a esta cuenta, con el recomendado primero.
+pub fn models() -> Result<Vec<Model>, String> {
+    let (mut session, _process) = open(&env::temp_dir())?;
+    let never = AtomicBool::new(false);
+    session
+        .connect(&never)
+        .and_then(|_| session.models(&never))
+        .map_err(Stop::into_message)
 }
 
 /// Envía la conversación. `answers` recibe la decisión del usuario tras cada
@@ -413,6 +441,24 @@ impl<W: Write> Session<W> {
         })
     }
 
+    fn models(&mut self, cancelled: &AtomicBool) -> Result<Vec<Model>, Stop> {
+        let mut result = self.call("model/list", json!({}), cancelled)?;
+        let listed = Vec::<ListedModel>::deserialize(result["data"].take())
+            .map_err(|error| format!("Respuesta inesperada de Codex: {error}"))?;
+        let mut listed: Vec<_> = listed.into_iter().filter(|model| !model.hidden).collect();
+        listed.sort_by_key(|model| !model.is_default);
+        if listed.is_empty() {
+            return Err(String::from("Codex no ofrece ningún modelo a esta cuenta.").into());
+        }
+        let models = listed.into_iter().map(|model| Model {
+            provider: Provider::Codex,
+            id: model.model,
+            name: model.display_name,
+            context: None,
+        });
+        Ok(models.collect())
+    }
+
     fn run(
         &mut self,
         request: &Request,
@@ -423,14 +469,19 @@ impl<W: Write> Session<W> {
     ) -> Result<(), Stop> {
         let info = self.connect(cancelled)?;
         emit(StreamEvent::Account(info));
-        let models = self.call("model/list", json!({}), cancelled)?;
-        let model = models["data"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|model| model["isDefault"] == true)
-            .and_then(|model| model["model"].as_str())
-            .ok_or_else(|| String::from("Codex no ofrece ningún modelo a esta cuenta."))?;
+        let models = self.models(cancelled)?;
+        let wanted = models.iter().find(|model| model.id == request.model);
+        let model = match wanted {
+            Some(model) => model.id.clone(),
+            None if request.model == OLD_MODEL => models[0].id.clone(),
+            None => {
+                emit(StreamEvent::Models(models));
+                return Err(
+                    String::from("Codex ya no ofrece ese modelo. Elige otro con /model.").into(),
+                );
+            }
+        };
+        emit(StreamEvent::Models(models));
 
         let is_agent = request.project.is_some();
         let (sandbox, instructions) = if is_agent {
@@ -701,6 +752,15 @@ mod tests {
 
     /// Ejecuta una sesión con las líneas que mandaría Codex.
     fn run(lines: &[Value], agent: bool, answer: bool) -> (Vec<StreamEvent>, Vec<Value>, bool) {
+        run_model(OLD_MODEL, lines, agent, answer)
+    }
+
+    fn run_model(
+        model: &str,
+        lines: &[Value],
+        agent: bool,
+        answer: bool,
+    ) -> (Vec<StreamEvent>, Vec<Value>, bool) {
         let (sender, receiver) = mpsc::channel();
         for line in lines {
             sender.send(line.to_string()).unwrap();
@@ -711,6 +771,7 @@ mod tests {
         let mut session = Session::new(Vec::new(), receiver);
         let messages = [Message::new(Role::User, "hola".into())];
         let request = Request {
+            model,
             messages: &messages,
             project: agent.then_some(Path::new(ROOT)),
         };
@@ -742,7 +803,9 @@ mod tests {
             json!({"id": 2, "result": {"account": {"type": "chatgpt"}}}),
             limits(3, false),
             json!({"id": 4, "result": {"data": [
-                {"model": "otro", "isDefault": false}, {"model": "bueno", "isDefault": true}
+                {"model": "otro", "displayName": "Otro", "isDefault": false},
+                {"model": "oculto", "displayName": "Oculto", "hidden": true},
+                {"model": "bueno", "displayName": "Bueno", "isDefault": true}
             ]}}),
             json!({"id": 5, "result": {
                 "thread": {"id": "t"}, "approvalPolicy": "untrusted", "approvalsReviewer": "user"
@@ -791,6 +854,23 @@ mod tests {
         let thread = sent.iter().find(|m| m["method"] == "thread/start").unwrap();
         assert_eq!(thread["params"]["model"], "bueno");
         assert_eq!(thread["params"]["sandbox"], "read-only");
+    }
+
+    #[test]
+    fn uses_the_chosen_model_and_lists_the_recommended_first() {
+        let (events, sent, ok) = run_model("otro", &with(vec![]), false, true);
+        assert!(ok);
+        let thread = sent.iter().find(|m| m["method"] == "thread/start").unwrap();
+        assert_eq!(thread["params"]["model"], "otro");
+        let models = events.iter().find_map(|event| match event {
+            StreamEvent::Models(models) => Some(models),
+            _ => None,
+        });
+        let names: Vec<_> = models.unwrap().iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["Bueno", "Otro"]);
+
+        let (_, sent, ok) = run_model("retirado", &with(vec![]), false, true);
+        assert!(!ok && !sent.iter().any(|m| m["method"] == "thread/start"));
     }
 
     #[test]

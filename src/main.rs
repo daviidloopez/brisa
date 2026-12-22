@@ -185,10 +185,9 @@ impl Worker {
         match command {
             Command::LoadModels(provider) => self.spawn(move |client, sender| {
                 let models = match provider {
-                    Provider::Codex => Ok(String::new()),
-                    _ => require_key(provider),
-                }
-                .and_then(|key| client.free_models(provider, &key));
+                    Provider::Codex => codex::models(),
+                    _ => require_key(provider).and_then(|key| client.free_models(provider, &key)),
+                };
                 send(sender, Msg::Models(provider, models));
             }),
             Command::CheckKey(provider) => self.spawn(move |client, sender| {
@@ -209,6 +208,7 @@ impl Worker {
             Command::Send {
                 id,
                 provider: provider @ Provider::Codex,
+                model,
                 messages,
                 tools,
                 ..
@@ -220,6 +220,7 @@ impl Worker {
                 self.answers = Some(sender);
                 self.spawn(move |_, sender| {
                     let request = codex::Request {
+                        model: &model,
                         messages: &messages,
                         project: (tools == ToolUse::Allowed).then_some(root.as_path()),
                     };

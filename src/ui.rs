@@ -2,8 +2,8 @@ use ratatui::{
     Frame,
     layout::{Constraint, Flex, Layout, Rect},
     style::{Color, Style, Stylize},
-    text::{Line, Text},
-    widgets::{Block, BorderType, Clear, List, ListState, Paragraph, Tabs, Wrap},
+    text::{Line, Span, Text},
+    widgets::{Block, BorderType, Clear, List, ListState, Paragraph, Wrap},
 };
 
 use similar::{ChangeTag, TextDiff};
@@ -38,12 +38,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     ])
     .areas(frame.area());
 
-    let titles = Tab::ALL.map(|tab| format!("F{} {}", tab.index() + 1, tab.title()));
-    let tabs = Tabs::new(titles)
-        .select(app.tab.index())
-        .highlight_style(Style::new().fg(ACCENT).bold())
-        .block(panel().title(" ≋ Brisa ".fg(ACCENT).bold()));
-    frame.render_widget(tabs, header);
+    frame.render_widget(tab_bar(app.tab, usize::from(header.width)), header);
 
     match app.tab {
         Tab::Chat => draw_chat(frame, app, body),
@@ -61,10 +56,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             "← →: elegir · Intro: confirmar · ↑↓: ver todo · Esc: detener"
         }
         Tab::Chat if app.is_busy() => "Esc: detener · ↑↓: desplazar",
-        Tab::Chat => "/: comandos · Intro: enviar · Tab: cambiar pestaña · /exit: salir",
-        Tab::Usage => "r: actualizar · Tab: cambiar pestaña",
+        Tab::Chat => "/: comandos · Intro: enviar · /exit: salir",
+        Tab::Usage => "r: actualizar",
         Tab::Settings => "↑↓: elegir IA · Intro: guardar clave · Supr: borrar clave",
-        Tab::Chats => "↑↓: elegir · Intro: abrir · Supr: borrar · Tab: cambiar pestaña",
+        Tab::Chats => "↑↓: elegir · Intro: abrir · Supr: borrar",
     };
     frame.render_widget(Paragraph::new(help).dark_gray(), footer);
 
@@ -79,7 +74,7 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
     let history = draw_input(frame, app, &app.input, area);
-    let model = app.state.model.as_deref().unwrap_or("sin modelo");
+    let model = app.model_name().unwrap_or("sin modelo");
     let mode = if app.agent { "AGENTE · " } else { "" };
     let title = format!(" {mode}{} · {model} ", app.state.provider.name());
     let folder = format!(" Carpeta: {} ", visible(&app.project));
@@ -276,6 +271,46 @@ fn set_cursor(frame: &mut Frame, app: &App, inner: Rect, row: usize, column: usi
     {
         frame.set_cursor_position((inner.x + column as u16, inner.y + row as u16));
     }
+}
+
+/// Pestañas como las de un navegador: la activa queda unida al contenido.
+fn tab_bar(active: Tab, width: usize) -> Text<'static> {
+    const BRAND: &str = " ≋ Brisa  ";
+    const HINT: &str = "Tab para cambiar ";
+    let line = Style::new().fg(Color::DarkGray);
+    let brand_width = BRAND.chars().count();
+    let mut top = vec![Span::raw(" ".repeat(brand_width))];
+    let mut middle = vec![BRAND.fg(ACCENT).bold()];
+    let mut bottom = vec![Span::styled("─".repeat(brand_width), line)];
+    let mut used = brand_width;
+    for tab in Tab::ALL {
+        let title = tab.title();
+        let inner = title.chars().count() + 2;
+        used += inner + 2;
+        if tab == active {
+            top.push(Span::styled(format!("╭{}╮", "─".repeat(inner)), line));
+            middle.push(Span::styled("│", line));
+            middle.push(format!(" {title} ").fg(ACCENT).bold());
+            middle.push(Span::styled("│", line));
+            bottom.push(Span::styled(format!("╯{}╰", " ".repeat(inner)), line));
+        } else {
+            top.push(" ".repeat(inner + 2).into());
+            middle.push(format!("  {title}  ").dark_gray());
+            bottom.push(Span::styled("─".repeat(inner + 2), line));
+        }
+    }
+    let free = width.saturating_sub(used);
+    let hint_width = HINT.chars().count();
+    if free > hint_width {
+        middle.push(" ".repeat(free - hint_width).into());
+        middle.push(HINT.dark_gray());
+    }
+    bottom.push(Span::styled("─".repeat(free), line));
+    Text::from(vec![
+        Line::from(top),
+        Line::from(middle),
+        Line::from(bottom),
+    ])
 }
 
 fn draw_history(frame: &mut Frame, app: &mut App, block: Block, history: Rect) {
@@ -662,6 +697,17 @@ mod tests {
         for text in ["/model", "Elegir la IA", "/agent", "/exit"] {
             assert!(screen.contains(text), "{text}");
         }
+    }
+
+    #[test]
+    fn tab_bar_marks_the_active_tab_and_explains_how_to_change() {
+        let mut app = app();
+        app.tab = Tab::Usage;
+        let screen = render(&mut app, 80, 20);
+        assert!(screen.contains("│ Usos │") && screen.contains("Tab para cambiar"));
+        assert!(!screen.contains("│ Chat │") && !screen.contains("F1"));
+        app.tab = Tab::Chat;
+        assert!(render(&mut app, 80, 20).contains("OpenRouter · Modelo B"));
     }
 
     #[test]

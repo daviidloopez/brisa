@@ -100,7 +100,7 @@ impl Provider {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Model {
     pub provider: Provider,
     pub id: String,
@@ -313,6 +313,8 @@ pub enum StreamEvent {
     ToolCalls(Vec<ToolCall>),
     /// Codex espera permiso para una acción.
     Approval(codex::Approval),
+    /// Modelos que ofrece Codex a la cuenta.
+    Models(Vec<Model>),
     /// Estado actualizado de la cuenta de Codex.
     Account(KeyInfo),
     Done {
@@ -482,14 +484,6 @@ impl Client {
                     context: model.context_length,
                 })
                 .collect());
-        }
-        if provider == Provider::Codex {
-            return Ok(vec![Model {
-                provider,
-                id: codex::MODEL.into(),
-                name: "Modelo recomendado (tu cuenta de ChatGPT)".into(),
-                context: None,
-            }]);
         }
         let listed: Vec<ListedModel> = self.get(provider, "/models", Some(key))?;
         let models = provider.allowed().iter().filter_map(|(id, name)| {

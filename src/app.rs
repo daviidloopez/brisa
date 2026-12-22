@@ -203,8 +203,8 @@ impl App {
         Self {
             tab: Tab::Chat,
             should_quit: false,
+            models: state.codex_models.clone(),
             state,
-            models: Vec::new(),
             picker: None,
             keys: [const { KeyStatus::Checking }; Provider::ALL.len()],
             settings_provider: Provider::default(),
@@ -247,6 +247,16 @@ impl App {
 
     fn has_key(&self, provider: Provider) -> bool {
         !matches!(self.key(provider), KeyStatus::Missing)
+    }
+
+    /// Nombre legible del modelo elegido.
+    pub fn model_name(&self) -> Option<&str> {
+        let id = self.state.model.as_ref()?;
+        let model = self
+            .models
+            .iter()
+            .find(|model| model.provider == self.state.provider && model.id == *id);
+        Some(model.map_or(id, |model| &model.name))
     }
 
     /// Modelos de los proveedores que tienen clave.
@@ -371,14 +381,7 @@ impl App {
         if self.picker.is_some() {
             return self.handle_picker_key(key.code);
         }
-        let code = match key.code {
-            // En muchos portátiles las teclas F dependen de Fn: Alt+número
-            // hace lo mismo.
-            KeyCode::Char(c @ '1'..='4') if key.modifiers == KeyModifiers::ALT => {
-                KeyCode::F(c as u8 - b'0')
-            }
-            code => code,
-        };
+        let code = key.code;
         // Con el menú de comandos abierto, Tab completa el nombre.
         if code == KeyCode::Tab
             && let Some(info) = self.menu().get(self.menu_index)
@@ -390,7 +393,6 @@ impl App {
         match code {
             KeyCode::Tab => self.tab = self.tab.next(),
             KeyCode::BackTab => self.tab = self.tab.previous(),
-            KeyCode::F(number @ 1..=4) => self.tab = Tab::ALL[usize::from(number) - 1],
             _ => {
                 return match self.tab {
                     Tab::Chat => self.handle_chat_key(code, control),
@@ -679,7 +681,7 @@ impl App {
                 .map(Command::LoadModels)
                 .collect();
             self.notice = Some(if pending.is_empty() {
-                "Añade una clave en Ajustes (F3) para ver modelos.".into()
+                "Añade una clave con /settings para ver modelos.".into()
             } else {
                 "Cargando modelos gratuitos…".into()
             });
@@ -779,7 +781,7 @@ impl App {
     fn is_ready(&mut self) -> bool {
         let provider = self.state.provider;
         if self.is_locked(provider) {
-            self.notice = Some("OpenRouter está bloqueado. Revisa Ajustes (F3).".into());
+            self.notice = Some("OpenRouter está bloqueado. Mira /settings.".into());
             return false;
         }
         if !self.has_key(provider) {
@@ -920,6 +922,9 @@ impl App {
                 self.groq_limits = Some(limits.clone());
                 return vec![];
             }
+            StreamEvent::Models(models) => {
+                return self.models_loaded(provider, Ok(models.clone()));
+            }
             StreamEvent::Account(info) => {
                 self.keys[provider.index()] = KeyStatus::Valid(info.clone());
                 return vec![];
@@ -1000,6 +1005,7 @@ impl App {
             StreamEvent::Accepted
             | StreamEvent::Limits(_)
             | StreamEvent::Account(_)
+            | StreamEvent::Models(_)
             | StreamEvent::Usage(_) => {
                 unreachable!("tratado arriba")
             }
@@ -1072,11 +1078,29 @@ impl App {
     ) -> Vec<Command> {
         let models = match result {
             Ok(models) => models,
+            Err(error) if provider == Provider::Codex => {
+                self.keys[provider.index()] = KeyStatus::Problem(error);
+                return vec![];
+            }
             Err(error) => {
                 self.notice = Some(error);
                 return vec![];
             }
         };
+        let is_news = provider == Provider::Codex && self.state.codex_models != models;
+        if is_news {
+            self.state.codex_models.clone_from(&models);
+        }
+        if self.models_chosen(provider, models) || is_news {
+            vec![self.save_state()]
+        } else {
+            vec![]
+        }
+    }
+
+    /// Sustituye los modelos del proveedor y, si hace falta, cambia el elegido.
+    /// Devuelve `true` si ha cambiado.
+    fn models_chosen(&mut self, provider: Provider, models: Vec<Model>) -> bool {
         self.picker = None;
         let default = models
             .iter()
@@ -1093,16 +1117,16 @@ impl App {
         // Sin modelo, o con uno cuya clave falta, se adopta el recién llegado.
         let needs_one = selected.is_none() || !self.has_key(self.state.provider);
         if (is_current && still_there) || (!is_current && !needs_one) {
-            return vec![];
+            return false;
         }
-        if let Some(old) = selected.filter(|_| is_current) {
+        if let Some(old) = selected.filter(|old| is_current && old != codex::OLD_MODEL) {
             self.notice = Some(format!(
                 "{old} ya no está disponible gratis. Revisa el modelo con /model."
             ));
         }
         self.state.provider = provider;
         self.state.model = default;
-        vec![self.save_state()]
+        true
     }
 
     fn key_checked(&mut self, provider: Provider, status: KeyStatus) -> Vec<Command> {
@@ -1141,7 +1165,7 @@ pub fn missing_key(provider: Provider) -> String {
         return "No se encuentra Codex. Instálalo y ejecuta `codex login`.".into();
     }
     format!(
-        "Falta la clave de {}. Añádela en Ajustes (F3).",
+        "Falta la clave de {}. Añádela con /settings.",
         provider.name()
     )
 }
@@ -1253,32 +1277,14 @@ mod tests {
     }
 
     #[test]
-    fn tabs_wrap_and_function_keys_select() {
+    fn tabs_wrap_in_both_directions() {
         let mut app = ready();
         press(&mut app, KeyCode::BackTab);
         assert_eq!(app.tab, Tab::Chats);
         press(&mut app, KeyCode::Tab);
         assert_eq!(app.tab, Tab::Chat);
-        press(&mut app, KeyCode::F(2));
+        app.tab = Tab::ALL[1];
         assert_eq!(app.tab, Tab::Usage);
-    }
-
-    #[test]
-    fn tabs_change_after_a_conversation_without_writing_numbers() {
-        let mut app = ready();
-        let id = ask(&mut app);
-        stream(&mut app, id, StreamEvent::Text("hola".into()));
-        stream(&mut app, id, StreamEvent::Done { truncated: false });
-        for (number, tab) in [('2', Tab::Usage), ('3', Tab::Settings), ('1', Tab::Chat)] {
-            press_with(&mut app, KeyCode::Char(number), KeyModifiers::ALT);
-            assert_eq!(app.tab, tab);
-            app.tab = Tab::Chat;
-            press(&mut app, KeyCode::F(number as u8 - b'0'));
-            assert_eq!(app.tab, tab);
-        }
-        assert_eq!(app.input.text(), "");
-        write(&mut app, "2");
-        assert_eq!(app.input.text(), "2");
     }
 
     #[test]
@@ -1425,7 +1431,7 @@ mod tests {
     #[test]
     fn key_is_trimmed_and_removed_from_the_input() {
         let mut app = ready();
-        press(&mut app, KeyCode::F(3));
+        app.tab = Tab::ALL[2];
         write(&mut app, " sk-1 ");
         assert_eq!(
             press(&mut app, KeyCode::Enter),
@@ -1437,7 +1443,7 @@ mod tests {
     #[test]
     fn changing_provider_clears_a_half_written_key() {
         let mut app = ready();
-        press(&mut app, KeyCode::F(3));
+        app.tab = Tab::ALL[2];
         write(&mut app, "sk-1");
         press(&mut app, KeyCode::Down);
         assert_eq!(app.settings_provider, Provider::Nvidia);
@@ -1719,7 +1725,7 @@ mod tests {
     #[test]
     fn opens_a_chat_with_its_folder() {
         let mut app = ready();
-        assert_eq!(press(&mut app, KeyCode::F(4)), [Command::ListChats]);
+        assert_eq!(press(&mut app, KeyCode::BackTab), [Command::ListChats]);
         let list = vec![summary("1"), summary("2")];
         app.handle(Msg::Chats(Ok((list, 0))));
         press(&mut app, KeyCode::Down);
@@ -1798,6 +1804,29 @@ mod tests {
         assert!(press(&mut app, KeyCode::Delete).is_empty());
         let commands = press(&mut app, KeyCode::Delete);
         assert_eq!(commands, [Command::DeleteKey(OPEN)]);
+    }
+
+    #[test]
+    fn codex_models_are_remembered_and_replace_the_old_name() {
+        let state = State {
+            provider: Provider::Codex,
+            model: Some(codex::OLD_MODEL.into()),
+            ..State::default()
+        };
+        let mut app = App::new(state, History::default());
+        let status = || KeyStatus::Valid(KeyInfo::default());
+        let commands = app.handle(Msg::Key(Provider::Codex, status()));
+        assert_eq!(commands, [Command::LoadModels(Provider::Codex)]);
+        let models = vec![model(Provider::Codex, "luna")];
+        let commands = app.handle(Msg::Models(Provider::Codex, Ok(models)));
+        assert!(matches!(commands[..], [Command::SaveState(_)]));
+        assert_eq!(app.state.model.as_deref(), Some("luna"));
+        assert!(app.notice.is_none());
+
+        // La siguiente vez ya no hace falta abrir Codex para saberlos.
+        let mut app = App::new(app.state, History::default());
+        assert!(app.handle(Msg::Key(Provider::Codex, status())).is_empty());
+        assert_eq!(app.available_models().count(), 1);
     }
 
     #[test]
