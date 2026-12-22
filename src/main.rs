@@ -16,7 +16,7 @@ use std::{
         mpsc::{self, RecvTimeoutError, Sender},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use app::{App, Command, KeyStatus, Msg};
@@ -29,6 +29,12 @@ use tools::Outcome;
 
 /// Pausa entre redibujados mientras llega una respuesta (unos 20 por segundo).
 const STREAM_FRAME: Duration = Duration::from_millis(50);
+
+/// En charlas largas cada dibujo cuesta más. Descansar diez veces lo que ha
+/// tardado limita el gasto a una décima parte de un núcleo.
+fn frame_pause(draw_time: Duration) -> Duration {
+    (draw_time * 10).clamp(STREAM_FRAME, Duration::from_secs(1))
+}
 
 fn main() -> io::Result<()> {
     let root = project_root()?;
@@ -64,9 +70,10 @@ fn run(terminal: &mut DefaultTerminal, root: PathBuf) -> io::Result<()> {
     thread::spawn(move || read_input(&sender));
 
     while !app.should_quit {
+        let started = Instant::now();
         terminal.draw(|frame| ui::draw(frame, &mut app))?;
         if app.is_busy() {
-            thread::sleep(STREAM_FRAME);
+            thread::sleep(frame_pause(started.elapsed()));
         }
         let first = if app.is_busy() {
             // Despierta cada segundo solo para actualizar el tiempo de espera.
@@ -244,4 +251,15 @@ fn check_key(client: &Client, provider: Provider) -> KeyStatus {
 /// Solo falla si la aplicación se está cerrando, y entonces ya da igual.
 fn send(sender: &Sender<Msg>, msg: Msg) {
     let _ = sender.send(msg);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slow_draws_are_spaced_out() {
+        let pause = |millis| frame_pause(Duration::from_millis(millis)).as_millis();
+        assert_eq!([pause(1), pause(20), pause(500)], [50, 200, 1000]);
+    }
 }
