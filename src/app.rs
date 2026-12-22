@@ -247,7 +247,13 @@ impl App {
     pub fn handle(&mut self, msg: Msg) -> Vec<Command> {
         // Guarda al terminar cada respuesta y tras cada paso del agente.
         let was_busy = self.is_busy();
-        let is_step = matches!(msg, Msg::Tool { .. });
+        let is_step = matches!(
+            msg,
+            Msg::Tool {
+                outcome: Outcome::Result(_),
+                ..
+            }
+        );
         let mut commands = self.process(msg);
         if was_busy && (is_step || !self.is_busy()) {
             commands.extend(self.save_chat());
