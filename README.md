@@ -62,3 +62,7 @@ Brisa solo lee y escribe dentro de la carpeta del proyecto, y nunca en `.git`.
 - NVIDIA y Groq no publican precios en su catálogo: Brisa solo admite una lista cerrada de modelos y no puede ver si cobran. Son gratis mientras la cuenta no tenga método de pago.
 - Brisa nunca cambia de modelo por su cuenta: solo lo propone.
 - La protección más fuerte es no tener saldo, tarjeta ni recarga automática en la cuenta.
+
+## Créditos
+
+Proyecto de [daviidloopez](https://github.com/daviidloopez), desarrollado con la ayuda de [Claude](https://claude.com/claude-code), la IA de Anthropic.
