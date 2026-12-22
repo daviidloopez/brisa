@@ -16,7 +16,7 @@ App de terminal ligera, escrita en Rust, para usar varias IAs gratuitas desde un
 - [x] 2. OpenRouter: chat en directo, bloqueo de pagos y claves guardadas en Windows
 - [x] 3. NVIDIA, Groq y pestaña de usos
 - [x] 4. Agente de código, siempre con permiso
-- [ ] 5. Medición de consumo y publicación del `.exe`
+- [x] 5. Medición de consumo y publicación del `.exe`
 
 ## Instalarla
 
@@ -36,7 +36,7 @@ Para compilarla tú, con [Rust](https://rustup.rs): `cargo run --release`.
 | Tecla | Acción |
 | --- | --- |
 | `Tab` / `Mayús+Tab` | Pestaña siguiente / anterior |
-| `F1` `F2` `F3` o `Alt+1` `Alt+2` `Alt+3` | Chat, Usos, Ajustes |
+| `F1` a `F4` o `Alt+1` a `Alt+4` | Chat, Usos, Ajustes, Charlas |
 | `Intro` | Enviar el mensaje |
 | `Esc` | Detener la respuesta |
 | `Ctrl+O` | Elegir modelo |
@@ -46,6 +46,12 @@ Para compilarla tú, con [Rust](https://rustup.rs): `cargo run --release`.
 | `Ctrl+R` | Reintentar con el modelo gratuito que propone Brisa |
 | `↑` `↓` `RePág` `AvPág` | Desplazar el chat |
 | `Ctrl+C` | Salir |
+
+## Charlas guardadas
+
+Cada conversación se guarda sola junto con la carpeta en la que trabajabas. En **Charlas** (`F4`), `Intro` abre la elegida y vuelve a su carpeta, y `Ctrl+D` dos veces la borra.
+
+Se guardan sin cifrar en `%APPDATA%\brisa\chats`, solo en tu equipo. Si el agente lee un archivo con posibles claves, como `.env`, ese contenido no se guarda; lo que escribas tú o responda la IA, sí.
 
 ## Modo agente
 
