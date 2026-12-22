@@ -3,6 +3,7 @@ use std::{collections::VecDeque, time::Instant};
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::{
+    codex,
     editor::Editor,
     provider::{
         Failure, KeyInfo, Limits, Message, Model, Provider, Role, StreamEvent, ToolCall, ToolUse,
@@ -75,11 +76,22 @@ pub enum Msg {
     },
 }
 
+/// Lo que espera el permiso del usuario, según quién lo vaya a hacer.
+#[derive(Debug)]
+pub enum Permission {
+    Tool(Action),
+    Codex(codex::Approval),
+}
+
 /// Trabajo que la aplicación pide hacer fuera de la interfaz.
 #[derive(Debug, PartialEq)]
 pub enum Command {
     LoadModels(Provider),
     CheckKey(Provider),
+    /// Abre Codex un momento para consultar la cuenta y el cupo.
+    CheckCodex,
+    /// Responde a un permiso pedido por Codex.
+    AnswerCodex(bool),
     SaveKey(Provider, String),
     DeleteKey(Provider),
     Send {
@@ -135,7 +147,7 @@ pub struct App {
     /// En modo agente, la IA puede usar herramientas.
     pub agent: bool,
     /// Acción que espera el permiso del usuario.
-    pub permission: Option<Action>,
+    pub permission: Option<Permission>,
     pub permission_scroll: usize,
     /// Herramientas pedidas en la última respuesta y aún sin resultado.
     pending: VecDeque<ToolCall>,
@@ -326,14 +338,17 @@ impl App {
     fn handle_permission_key(&mut self, code: KeyCode, control: bool) -> Vec<Command> {
         match code {
             KeyCode::Char('y') if control => {
-                let Some(action) = self.permission.take() else {
-                    return vec![];
-                };
                 let id = self.request;
-                return vec![Command::RunAction { id, action }];
+                return match self.permission.take() {
+                    Some(Permission::Tool(action)) => vec![Command::RunAction { id, action }],
+                    Some(Permission::Codex(_)) => vec![Command::AnswerCodex(true)],
+                    None => vec![],
+                };
             }
             KeyCode::Char('x') if control => {
-                self.permission = None;
+                if let Some(Permission::Codex(_)) = self.permission.take() {
+                    return vec![Command::AnswerCodex(false)];
+                }
                 return self.tool_finished(
                     "El usuario ha rechazado esta acción. No la repitas: propón otra cosa o pregunta."
                         .into(),
@@ -351,7 +366,12 @@ impl App {
 
     fn handle_usage_key(&mut self, code: KeyCode) -> Vec<Command> {
         match code {
-            KeyCode::Char('r') => Provider::ALL.map(Command::CheckKey).into(),
+            KeyCode::Char('r') => {
+                let with_key = Provider::ALL.into_iter().filter(|p| *p != Provider::Codex);
+                let mut commands: Vec<_> = with_key.map(Command::CheckKey).collect();
+                commands.push(Command::CheckCodex);
+                commands
+            }
             _ => vec![],
         }
     }
@@ -369,6 +389,13 @@ impl App {
                 self.key_input.take();
                 self.settings_provider = Provider::ALL[index];
             }
+            // Codex no usa clave: tiene su propio inicio de sesión.
+            KeyCode::Enter if provider == Provider::Codex => {
+                self.key_input.take();
+                self.notice = Some("Consultando Codex…".into());
+                return vec![Command::CheckCodex];
+            }
+            _ if provider == Provider::Codex => {}
             KeyCode::Enter => {
                 let key = self.key_input.take().trim().to_owned();
                 if key.is_empty() {
@@ -562,7 +589,7 @@ impl App {
         match outcome {
             Outcome::Result(text) => self.tool_finished(text),
             Outcome::NeedsPermission(action) => {
-                self.permission = Some(action);
+                self.permission = Some(Permission::Tool(action));
                 self.permission_scroll = 0;
                 vec![]
             }
@@ -605,6 +632,7 @@ impl App {
     fn cancel(&mut self) -> Vec<Command> {
         // Lo que aún llegue de esta petición se descartará por su número.
         self.request += 1;
+        self.permission = None;
         if !self.pending.is_empty() {
             // Cada herramienta pedida necesita una respuesta en el historial.
             while !self.pending.is_empty() {
@@ -612,7 +640,6 @@ impl App {
                     "Detenido por el usuario; puede haberse hecho en parte.".into(),
                 );
             }
-            self.permission = None;
             self.activity = Activity::Idle;
             self.notice =
                 Some("Agente detenido. Escribe qué hacer, o pulsa Intro para continuar.".into());
@@ -642,6 +669,10 @@ impl App {
             StreamEvent::Accepted => return vec![self.count(provider.key_name(), 1, 0)],
             StreamEvent::Limits(limits) => {
                 self.groq_limits = Some(limits.clone());
+                return vec![];
+            }
+            StreamEvent::Account(info) => {
+                self.keys[provider.index()] = KeyStatus::Valid(info.clone());
                 return vec![];
             }
             _ => {}
@@ -678,6 +709,11 @@ impl App {
                 }
                 vec![]
             }
+            StreamEvent::Approval(approval) => {
+                self.permission = Some(Permission::Codex(approval));
+                self.permission_scroll = 0;
+                vec![]
+            }
             StreamEvent::ToolCalls(calls) => {
                 if let Some(entry) = self.entries.last_mut() {
                     entry.message.tool_calls = calls.clone();
@@ -711,7 +747,10 @@ impl App {
                 self.finish_with_failure(failure);
                 refresh_key(provider)
             }
-            StreamEvent::Accepted | StreamEvent::Limits(_) | StreamEvent::Usage(_) => {
+            StreamEvent::Accepted
+            | StreamEvent::Limits(_)
+            | StreamEvent::Account(_)
+            | StreamEvent::Usage(_) => {
                 unreachable!("tratado arriba")
             }
         }
@@ -850,6 +889,9 @@ impl App {
 }
 
 pub fn missing_key(provider: Provider) -> String {
+    if provider == Provider::Codex {
+        return "No se encuentra Codex. Instálalo y ejecuta `codex login`.".into();
+    }
     format!(
         "Falta la clave de {}. Añádela en Ajustes (F3).",
         provider.name()
@@ -1252,6 +1294,27 @@ mod tests {
         assert_eq!(messages[0].role, Role::System);
         assert_eq!(messages[3].tool_call_id.as_deref(), Some("0"));
         assert!(messages[4].content.contains("rechazado"));
+    }
+
+    #[test]
+    fn codex_permissions_go_back_to_codex() {
+        for (key, answer) in [('y', true), ('x', false)] {
+            let mut app = ready();
+            let id = ask(&mut app);
+            let approval = codex::Approval::Run {
+                command: "dir".into(),
+                reason: None,
+            };
+            stream(&mut app, id, StreamEvent::Approval(approval.clone()));
+            assert!(press(&mut app, KeyCode::Enter).is_empty());
+            let commands = press_with(&mut app, KeyCode::Char(key), KeyModifiers::CONTROL);
+            assert_eq!(commands, [Command::AnswerCodex(answer)]);
+            assert!(app.permission.is_none() && app.is_busy());
+
+            stream(&mut app, id, StreamEvent::Approval(approval));
+            assert!(press(&mut app, KeyCode::Esc).contains(&Command::Cancel));
+            assert!(app.permission.is_none() && !app.is_busy());
+        }
     }
 
     #[test]

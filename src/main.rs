@@ -1,4 +1,5 @@
 mod app;
+mod codex;
 mod editor;
 mod files;
 mod provider;
@@ -20,7 +21,7 @@ use std::{
 };
 
 use app::{App, Command, KeyStatus, Msg};
-use provider::{ChatRequest, Client, KeyInfo, Provider, StreamEvent};
+use provider::{ChatRequest, Client, KeyInfo, Provider, StreamEvent, ToolUse};
 use ratatui::{
     DefaultTerminal,
     crossterm::event::{self, Event, KeyCode, KeyEventKind},
@@ -130,6 +131,8 @@ struct Worker {
     client: Arc<Client>,
     sender: Sender<Msg>,
     cancelled: Arc<AtomicBool>,
+    /// Decisiones del usuario para la sesión de Codex en curso.
+    answers: Option<Sender<bool>>,
     root: Arc<PathBuf>,
 }
 
@@ -139,6 +142,7 @@ impl Worker {
             client: Arc::new(Client::new()),
             sender,
             cancelled: Arc::default(),
+            answers: None,
             root: Arc::new(root),
         }
     }
@@ -152,13 +156,57 @@ impl Worker {
     fn run(&mut self, command: Command, app: &mut App) {
         match command {
             Command::LoadModels(provider) => self.spawn(move |client, sender| {
-                let models =
-                    require_key(provider).and_then(|key| client.free_models(provider, &key));
+                let models = match provider {
+                    Provider::Codex => Ok(String::new()),
+                    _ => require_key(provider),
+                }
+                .and_then(|key| client.free_models(provider, &key));
                 send(sender, Msg::Models(provider, models));
             }),
             Command::CheckKey(provider) => self.spawn(move |client, sender| {
                 send(sender, Msg::Key(provider, check_key(client, provider)));
             }),
+            Command::CheckCodex => self.spawn(|_, sender| {
+                let status = match codex::is_installed().then(codex::status) {
+                    Some(Ok(info)) => KeyStatus::Valid(info),
+                    Some(Err(error)) => KeyStatus::Problem(error),
+                    None => KeyStatus::Missing,
+                };
+                send(sender, Msg::Key(Provider::Codex, status));
+            }),
+            Command::AnswerCodex(answer) => {
+                // Solo falla si la sesión acaba de terminar.
+                let _ = self.answers.as_ref().map(|answers| answers.send(answer));
+            }
+            Command::Send {
+                id,
+                provider: provider @ Provider::Codex,
+                messages,
+                tools,
+                ..
+            } => {
+                self.cancelled = Arc::default();
+                let cancelled = Arc::clone(&self.cancelled);
+                let root = Arc::clone(&self.root);
+                let (sender, answers) = mpsc::channel();
+                self.answers = Some(sender);
+                self.spawn(move |_, sender| {
+                    let request = codex::Request {
+                        messages: &messages,
+                        project: (tools == ToolUse::Allowed).then_some(root.as_path()),
+                    };
+                    codex::chat(&request, &answers, &cancelled, |event| {
+                        send(
+                            sender,
+                            Msg::Stream {
+                                id,
+                                provider,
+                                event,
+                            },
+                        );
+                    });
+                });
+            }
             Command::SaveKey(provider, key) => self.spawn(move |client, sender| {
                 let result: Result<KeyInfo, String> = client
                     .validate_new_key(provider, &key)
@@ -238,6 +286,14 @@ fn require_key(provider: Provider) -> Result<String, String> {
 }
 
 fn check_key(client: &Client, provider: Provider) -> KeyStatus {
+    if provider == Provider::Codex {
+        // Abrirlo gasta memoria: al arrancar basta con saber si está.
+        return if codex::is_installed() {
+            KeyStatus::Valid(KeyInfo::default())
+        } else {
+            KeyStatus::Missing
+        };
+    }
     match store::load_key(provider) {
         Ok(Some(key)) => match client.key_info(provider, &key) {
             Ok(info) => KeyStatus::Valid(info),

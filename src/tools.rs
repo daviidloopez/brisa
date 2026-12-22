@@ -27,7 +27,7 @@ const MAX_LISTED: usize = 300;
 const MAX_MATCHES: usize = 50;
 const MAX_SEARCHED_BYTES: u64 = 1024 * 1024;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const IGNORED_DIRECTORIES: [&str; 8] = [
     ".git",
     "target",
@@ -248,7 +248,7 @@ fn read_file(
     Ok(output)
 }
 
-fn is_secret(name: &str) -> bool {
+pub fn is_secret(name: &str) -> bool {
     let name = name.to_lowercase();
     let file = name.rsplit(['/', '\\']).next().unwrap_or_default();
     file.starts_with(".env")
@@ -431,7 +431,7 @@ fn run(
 }
 
 /// Cierra el comando y los programas que haya abierto.
-fn kill_tree(child: &mut Child) {
+pub fn kill_tree(child: &mut Child) {
     let _ = Command::new("taskkill.exe")
         .args(["/T", "/F", "/PID", &child.id().to_string()])
         .stdin(Stdio::null())

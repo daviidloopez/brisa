@@ -9,7 +9,8 @@ use ratatui::{
 use similar::{ChangeTag, TextDiff};
 
 use crate::{
-    app::{Activity, App, KeyStatus, Tab},
+    app::{Activity, App, KeyStatus, Permission, Tab},
+    codex::{Approval, FileDiff},
     editor::Editor,
     files::Change,
     provider::{KeyInfo, Provider, Role},
@@ -88,24 +89,29 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
 }
 
 fn draw_permission(frame: &mut Frame, app: &mut App, area: Rect) {
-    let Some(action) = &app.permission else {
+    let Some(permission) = &app.permission else {
         return;
     };
-    let (title, text) = match action {
-        Action::Write(change) => ("¿Permitir este cambio?", diff(std::slice::from_ref(change))),
-        Action::Run(command) => {
-            let mut text = Text::from(vec![
-                Line::from("Se ejecutará en PowerShell con tus permisos:"),
-                "".into(),
-            ]);
-            text.extend(plain(command).bold());
-            text.push_line("");
-            text.push_line(
-                "Puede afectar a cosas fuera del proyecto. Si no lo entiendes, recházalo.".yellow(),
-            );
-            ("¿Permitir este comando?", text)
+    let (title, text) = match permission {
+        Permission::Codex(Approval::Patch(changes)) => {
+            ("¿Permitir estos cambios de Codex?", codex_diff(changes))
         }
-        Action::ReadSecret { name, .. } => (
+        Permission::Codex(Approval::Run { command, reason }) => {
+            let reason = reason
+                .as_deref()
+                .map(|reason| format!("Motivo de Codex: {reason}"));
+            (
+                "¿Permitir este comando de Codex?",
+                command_text(command, reason),
+            )
+        }
+        Permission::Tool(Action::Write(change)) => {
+            ("¿Permitir este cambio?", diff(std::slice::from_ref(change)))
+        }
+        Permission::Tool(Action::Run(command)) => {
+            ("¿Permitir este comando?", command_text(command, None))
+        }
+        Permission::Tool(Action::ReadSecret { name, .. }) => (
             "¿Permitir leer este archivo?",
             Text::from(vec![
                 Line::from(visible(name).bold()),
@@ -117,6 +123,39 @@ fn draw_permission(frame: &mut Frame, app: &mut App, area: Rect) {
         ),
     };
     app.permission_scroll = draw_scrolled(frame, title, text, app.permission_scroll, area);
+}
+
+fn command_text(command: &str, reason: Option<String>) -> Text<'static> {
+    let mut text = Text::from(vec![
+        Line::from("Se ejecutará en PowerShell con tus permisos:"),
+        "".into(),
+    ]);
+    text.extend(plain(command).bold());
+    text.push_line("");
+    if let Some(reason) = reason {
+        text.extend(plain(&reason));
+    }
+    text.push_line(
+        "Puede afectar a cosas fuera del proyecto. Si no lo entiendes, recházalo.".yellow(),
+    );
+    text
+}
+
+fn codex_diff(changes: &[FileDiff]) -> Text<'static> {
+    let mut text = Text::default();
+    for change in changes {
+        text.push_line(visible(&change.describe()).fg(ACCENT).bold());
+        for line in change.diff.lines() {
+            let shown = visible(line);
+            text.push_line(match line.chars().next() {
+                Some('-') => shown.red(),
+                Some('+') => shown.green(),
+                _ => shown.into(),
+            });
+        }
+        text.push_line("");
+    }
+    text
 }
 
 /// Dibuja un texto desde arriba, avisa si queda más y devuelve la posición
@@ -277,24 +316,29 @@ fn draw_usage(frame: &mut Frame, app: &App, area: Rect) {
             (KeyStatus::Valid(_), Provider::Nvidia) => {
                 lines.push("NVIDIA no informa del uso; su límite es por minuto.".into());
             }
-            (status, _) => lines.push(key_summary(status).into()),
+            (KeyStatus::Valid(info), Provider::Codex) => lines.extend(codex_usage(info)),
+            (status, provider) => lines.push(key_summary(provider, status).into()),
         }
-        for (label, days) in [("hoy", 1), ("7 días", 7)] {
+        let [day, week] = [1, 7].map(|days| {
             let count = app.history.total(provider.key_name(), today, days);
-            lines.push(
-                format!(
-                    "Contado por Brisa ({label}): {} peticiones, {} tokens",
-                    count.requests, count.tokens
-                )
-                .dark_gray()
-                .into(),
-            );
-        }
+            format!("{} peticiones y {} tokens", count.requests, count.tokens)
+        });
+        let counted = format!("Contado por Brisa: hoy {day}; en 7 días, {week}");
+        lines.push(counted.dark_gray().into());
         lines.push("".into());
     }
     lines.push("Lo contado por Brisa es una estimación. Los días cambian a las 00:00 UTC.".into());
     let content = Paragraph::new(lines).wrap(Wrap { trim: true });
     frame.render_widget(content.block(Block::bordered().title(" Usos ")), area);
+}
+
+fn codex_usage(info: &KeyInfo) -> Vec<Line<'static>> {
+    let Some(limits) = &info.codex else {
+        return vec!["Pulsa r para consultar el cupo de tu cuenta.".into()];
+    };
+    let mut lines = vec![Line::from(format!("Plan de ChatGPT: {}", limits.plan))];
+    lines.extend(limits.windows.iter().map(|w| Line::from(w.describe())));
+    lines
 }
 
 fn groq_usage(app: &App) -> String {
@@ -323,7 +367,18 @@ fn key_usage(info: &KeyInfo) -> Vec<Line<'static>> {
     ]
 }
 
-fn key_summary(status: &KeyStatus) -> String {
+fn key_summary(provider: Provider, status: &KeyStatus) -> String {
+    if provider == Provider::Codex {
+        return match status {
+            KeyStatus::Checking => "Buscando Codex…".into(),
+            KeyStatus::Missing => "No está instalado.".into(),
+            KeyStatus::Problem(error) => error.clone(),
+            KeyStatus::Valid(info) => match &info.codex {
+                Some(limits) => format!("Conectado con tu cuenta de ChatGPT ({}).", limits.plan),
+                None => "Instalado. Usa su propia sesión, sin clave.".into(),
+            },
+        };
+    }
     match status {
         KeyStatus::Checking => "Comprobando la clave…".into(),
         KeyStatus::Missing => "Sin clave guardada.".into(),
@@ -344,7 +399,7 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
     .areas(area);
 
     let provider = app.settings_provider;
-    let items = Provider::ALL.map(|p| format!("{}: {}", p.name(), key_summary(app.key(p))));
+    let items = Provider::ALL.map(|p| format!("{}: {}", p.name(), key_summary(p, app.key(p))));
     let list = List::new(items)
         .highlight_symbol("> ")
         .highlight_style(Style::new().fg(ACCENT).bold())
@@ -353,10 +408,11 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_stateful_widget(list, providers, &mut state);
 
     let block = Block::bordered()
-        .title(format!(
-            " Clave de {}: pégala y pulsa Intro ",
-            provider.name()
-        ))
+        .title(if provider == Provider::Codex {
+            " Codex no necesita clave: pulsa Intro para comprobarlo ".into()
+        } else {
+            format!(" Clave de {}: pégala y pulsa Intro ", provider.name())
+        })
         .border_style(Style::new().fg(ACCENT));
     let inner = block.inner(input);
     let typed = app.key_input.text().chars().count();
@@ -453,7 +509,7 @@ mod tests {
         let mut app = app();
         for (tab, text) in [
             (Tab::Chat, "Escribe tu pregunta"),
-            (Tab::Usage, "Contado por Brisa (7 días)"),
+            (Tab::Usage, "Contado por Brisa: hoy"),
             (Tab::Settings, "Protección contra pagos: activa"),
         ] {
             app.tab = tab;
@@ -476,7 +532,7 @@ mod tests {
     fn permission_shows_the_whole_command() {
         let mut app = app();
         let command = format!("{}\u{202e}borra", "echo hola\n".repeat(50));
-        app.permission = Some(Action::Run(command));
+        app.permission = Some(Permission::Tool(Action::Run(command)));
         let screen = render(&mut app, 80, 20);
         assert!(screen.contains("¿Permitir este comando?") && screen.contains("hay más abajo"));
         app.permission_scroll = 10_000;
@@ -487,11 +543,11 @@ mod tests {
     #[test]
     fn shows_the_proposed_changes() {
         let mut app = app();
-        app.permission = Some(Action::Write(Change::sample(
+        app.permission = Some(Permission::Tool(Action::Write(Change::sample(
             "a.txt",
             "uno\ndos\n",
             "uno\ntres\n",
-        )));
+        ))));
         let screen = render(&mut app, 80, 20);
         for text in [
             "Modifica a.txt",

@@ -15,6 +15,8 @@ use ureq::{
 };
 
 /// Los modelos gratuitos pueden tardar en arrancar, pero no indefinidamente.
+use crate::codex;
+
 const FIRST_RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -24,10 +26,17 @@ pub enum Provider {
     OpenRouter,
     Nvidia,
     Groq,
+    /// Cuenta de ChatGPT, a través del programa Codex.
+    Codex,
 }
 
 impl Provider {
-    pub const ALL: [Provider; 3] = [Provider::OpenRouter, Provider::Nvidia, Provider::Groq];
+    pub const ALL: [Provider; 4] = [
+        Provider::OpenRouter,
+        Provider::Nvidia,
+        Provider::Groq,
+        Provider::Codex,
+    ];
 
     pub fn index(self) -> usize {
         self as usize
@@ -38,6 +47,7 @@ impl Provider {
             Provider::OpenRouter => "OpenRouter",
             Provider::Nvidia => "NVIDIA",
             Provider::Groq => "Groq",
+            Provider::Codex => "Codex",
         }
     }
 
@@ -47,6 +57,7 @@ impl Provider {
             Provider::OpenRouter => "openrouter",
             Provider::Nvidia => "nvidia",
             Provider::Groq => "groq",
+            Provider::Codex => "codex",
         }
     }
 
@@ -55,6 +66,7 @@ impl Provider {
             Provider::OpenRouter => "openrouter.ai/keys",
             Provider::Nvidia => "build.nvidia.com",
             Provider::Groq => "console.groq.com/keys",
+            Provider::Codex => "openai.com/codex",
         }
     }
 
@@ -63,6 +75,8 @@ impl Provider {
             Provider::OpenRouter => "https://openrouter.ai/api/v1",
             Provider::Nvidia => "https://integrate.api.nvidia.com/v1",
             Provider::Groq => "https://api.groq.com/openai/v1",
+            // No usa HTTP: ver el módulo `codex`.
+            Provider::Codex => "",
         }
     }
 
@@ -70,7 +84,7 @@ impl Provider {
     /// estos modelos, revisados a mano, y el primero es el predeterminado.
     fn allowed(self) -> &'static [(&'static str, &'static str)] {
         match self {
-            Provider::OpenRouter => &[],
+            Provider::OpenRouter | Provider::Codex => &[],
             Provider::Nvidia => &[
                 ("qwen/qwen4-35b-a3b", "Qwen4 35B"),
                 ("moonshotai/kimi-k3.1-pro", "Kimi K3.1 Pro"),
@@ -151,6 +165,8 @@ pub struct KeyInfo {
     pub limit: Option<f64>,
     #[serde(default)]
     pub free_model_daily_requests: Option<DailyRequests>,
+    #[serde(skip)]
+    pub codex: Option<codex::Limits>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -239,6 +255,13 @@ struct CostDetails {
 }
 
 impl Usage {
+    pub fn tokens(total_tokens: u64) -> Self {
+        Self {
+            total_tokens,
+            ..Self::default()
+        }
+    }
+
     /// Coste cobrado por OpenRouter o por el proveedor final.
     pub fn charged(&self) -> f64 {
         let upstream = self
@@ -282,6 +305,10 @@ pub enum StreamEvent {
     Text(String),
     Usage(Usage),
     ToolCalls(Vec<ToolCall>),
+    /// Codex espera permiso para una acción.
+    Approval(codex::Approval),
+    /// Estado actualizado de la cuenta de Codex.
+    Account(KeyInfo),
     Done {
         truncated: bool,
     },
@@ -450,6 +477,14 @@ impl Client {
                 })
                 .collect());
         }
+        if provider == Provider::Codex {
+            return Ok(vec![Model {
+                provider,
+                id: codex::MODEL.into(),
+                name: "Modelo recomendado (tu cuenta de ChatGPT)".into(),
+                context: None,
+            }]);
+        }
         let listed: Vec<ListedModel> = self.get(provider, "/models", Some(key))?;
         let models = provider.allowed().iter().filter_map(|(id, name)| {
             let found = listed.iter().find(|model| model.id == *id)?;
@@ -472,7 +507,7 @@ impl Client {
                 Ok(KeyInfo::default())
             }
             // Su catálogo es público, así que no sirve para validar la clave.
-            Provider::Nvidia => Ok(KeyInfo::default()),
+            Provider::Nvidia | Provider::Codex => Ok(KeyInfo::default()),
         }
     }
 
@@ -1035,7 +1070,7 @@ mod tests {
             assert!(!models.is_empty());
             client.verify_free(provider, &models[0].id).unwrap();
         }
-        for provider in Provider::ALL {
+        for provider in [Provider::OpenRouter, Provider::Nvidia, Provider::Groq] {
             let error = client.validate_new_key(provider, "no-valida").unwrap_err();
             assert!(error.contains("[401]"), "{error}");
         }
