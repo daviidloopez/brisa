@@ -41,6 +41,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Tab::Chat => draw_chat(frame, app, body),
         Tab::Usage => draw_usage(frame, app, body),
         Tab::Settings => draw_settings(frame, app, body),
+        Tab::Chats => draw_chats(frame, app, body),
     }
     if let Some(text) = &app.notice {
         let text = Paragraph::new(text.as_str()).wrap(Wrap { trim: true });
@@ -53,12 +54,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         }
         Tab::Chat if app.is_busy() => "Esc: detener · ↑↓: desplazar · Ctrl+C: salir",
         Tab::Chat => {
-            "Intro: enviar · Tab o Alt+1/2/3: pestañas · Ctrl+G: agente · Ctrl+O: modelo · Ctrl+N: nuevo · Ctrl+C: salir"
+            "Intro: enviar · Tab o Alt+1/2/3/4: pestañas · Ctrl+G: agente · Ctrl+O: modelo · Ctrl+N: nuevo · Ctrl+C: salir"
         }
         Tab::Usage => "r: actualizar · Tab: cambiar pestaña · Ctrl+C: salir",
         Tab::Settings => {
             "↑↓: elegir IA · Intro: guardar clave · Ctrl+D: borrar clave · Ctrl+C: salir"
         }
+        Tab::Chats => "↑↓: elegir · Intro: abrir · Ctrl+D: borrar · Tab: cambiar pestaña",
     };
     frame.render_widget(Paragraph::new(help).dark_gray(), footer);
 
@@ -76,7 +78,10 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
     let model = app.state.model.as_deref().unwrap_or("sin modelo");
     let mode = if app.agent { "AGENTE · " } else { "" };
     let title = format!(" {mode}{} · {model} ", app.state.provider.name());
-    let block = Block::bordered().title(title);
+    let folder = format!(" Carpeta: {} ", visible(&app.project));
+    let block = Block::bordered()
+        .title(title)
+        .title_bottom(folder.dark_gray());
     let inner = block.inner(history);
     let content = Paragraph::new(conversation(app)).wrap(Wrap { trim: false });
     let overflow = content
@@ -390,6 +395,29 @@ fn key_summary(provider: Provider, status: &KeyStatus) -> String {
     }
 }
 
+fn draw_chats(frame: &mut Frame, app: &App, area: Rect) {
+    let block = Block::bordered().title(" Charlas guardadas ");
+    if app.chats.is_empty() {
+        let text = "Aún no hay charlas. Se guardan solas al recibir la primera respuesta.";
+        let content = Paragraph::new(text).wrap(Wrap { trim: true });
+        frame.render_widget(content.block(block), area);
+        return;
+    }
+    let items = app.chats.iter().map(|chat| {
+        let is_open = app.chat_id.as_ref() == Some(&chat.id);
+        let mark = if is_open { " (abierta)" } else { "" };
+        let details = format!("{} · {} mensajes", chat.age(), chat.messages);
+        Text::from(vec![
+            Line::from(format!("{}{mark}", visible(&chat.title)).bold()),
+            Line::from(format!("Carpeta: {}", visible(&chat.folder)).fg(ACCENT)),
+            Line::from(details.dark_gray()),
+        ])
+    });
+    let list = List::new(items).highlight_symbol("> ").block(block);
+    let mut state = ListState::default().with_selected(Some(app.selected_chat));
+    frame.render_stateful_widget(list, area, &mut state);
+}
+
 fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
     let [providers, input, info] = Layout::vertical([
         Constraint::Length(Provider::ALL.len() as u16 + 2),
@@ -471,7 +499,8 @@ fn draw_picker(frame: &mut Frame, app: &App) {
 mod tests {
     use super::*;
     use crate::{
-        app::{Entry, Msg},
+        app::Msg,
+        chats::{Entry, Summary},
         provider::{Limits, Message, Model},
         store::State,
         usage::History,
@@ -511,6 +540,7 @@ mod tests {
             (Tab::Chat, "Escribe tu pregunta"),
             (Tab::Usage, "Contado por Brisa: hoy"),
             (Tab::Settings, "Protección contra pagos: activa"),
+            (Tab::Chats, "Aún no hay charlas"),
         ] {
             app.tab = tab;
             assert!(render(&mut app, 100, 24).contains(text));
@@ -526,6 +556,30 @@ mod tests {
         app.scroll = 10_000;
         assert!(render(&mut app, 60, 20).contains("línea 0."));
         assert!(app.scroll < 200);
+    }
+
+    #[test]
+    fn chats_show_their_folder() {
+        let mut app = app();
+        app.project = r"C:\actual".into();
+        assert!(render(&mut app, 80, 20).contains(r"Carpeta: C:\actual"));
+        app.tab = Tab::Chats;
+        app.chat_id = Some("1".into());
+        app.chats = vec![Summary {
+            id: "1".into(),
+            title: "Arregla el login".into(),
+            folder: r"C:\web".into(),
+            updated: 0,
+            messages: 4,
+        }];
+        let screen = render(&mut app, 80, 20);
+        for text in [
+            "Arregla el login (abierta)",
+            r"Carpeta: C:\web",
+            "4 mensajes",
+        ] {
+            assert!(screen.contains(text), "{text}");
+        }
     }
 
     #[test]

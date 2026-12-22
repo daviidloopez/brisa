@@ -3,6 +3,7 @@ use std::{collections::VecDeque, time::Instant};
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::{
+    chats::{self, Chat, Entry, Summary},
     codex,
     editor::Editor,
     provider::{
@@ -23,16 +24,18 @@ pub enum Tab {
     Chat,
     Usage,
     Settings,
+    Chats,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 3] = [Tab::Chat, Tab::Usage, Tab::Settings];
+    pub const ALL: [Tab; 4] = [Tab::Chat, Tab::Usage, Tab::Settings, Tab::Chats];
 
     pub fn title(self) -> &'static str {
         match self {
             Tab::Chat => "Chat",
             Tab::Usage => "Usos",
             Tab::Settings => "Ajustes",
+            Tab::Chats => "Charlas",
         }
     }
 
@@ -74,6 +77,19 @@ pub enum Msg {
         id: u64,
         outcome: Outcome,
     },
+    Chats(Result<(Vec<Summary>, usize), String>),
+    ChatOpened {
+        id: String,
+        result: Result<OpenedChat, String>,
+    },
+}
+
+pub struct OpenedChat {
+    pub chat: Chat,
+    /// Carpeta en la que se trabaja ahora.
+    pub folder: String,
+    /// La carpeta de la conversación ya no existe y se mantiene la actual.
+    pub is_folder_missing: bool,
 }
 
 /// Lo que espera el permiso del usuario, según quién lo vaya a hacer.
@@ -114,11 +130,11 @@ pub enum Command {
     Cancel,
     SaveState(State),
     SaveUsage,
-}
-
-pub struct Entry {
-    pub message: Message,
-    pub note: Option<String>,
+    SaveChat(String, Chat),
+    ListChats,
+    /// Carga una conversación y cambia a su carpeta.
+    OpenChat(String),
+    DeleteChat(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,6 +159,12 @@ pub struct App {
     pub key_input: Editor,
     pub input: Editor,
     pub entries: Vec<Entry>,
+    /// Identificador de la conversación actual, cuando ya tiene mensajes.
+    pub chat_id: Option<String>,
+    pub chats: Vec<Summary>,
+    pub selected_chat: usize,
+    /// Conversación que se borrará si se confirma.
+    delete_armed: Option<String>,
     pub activity: Activity,
     /// En modo agente, la IA puede usar herramientas.
     pub agent: bool,
@@ -182,6 +204,10 @@ impl App {
             key_input: Editor::default(),
             input: Editor::default(),
             entries: Vec::new(),
+            chat_id: None,
+            chats: Vec::new(),
+            selected_chat: 0,
+            delete_armed: None,
             activity: Activity::Idle,
             agent: false,
             permission: None,
@@ -219,6 +245,28 @@ impl App {
     }
 
     pub fn handle(&mut self, msg: Msg) -> Vec<Command> {
+        // Guarda al terminar cada respuesta y tras cada paso del agente.
+        let was_busy = self.is_busy();
+        let is_step = matches!(msg, Msg::Tool { .. });
+        let mut commands = self.process(msg);
+        if was_busy && (is_step || !self.is_busy()) {
+            commands.extend(self.save_chat());
+        }
+        commands
+    }
+
+    /// Conversación lista para guardar, o `None` si no hay nada.
+    pub fn save_chat(&self) -> Option<Command> {
+        let mut entries = self.entries.clone();
+        // Si se cierra a medias, cada herramienta pedida necesita respuesta.
+        for call in &self.pending {
+            entries.push(tool_result(call, "Interrumpido antes de terminar.".into()));
+        }
+        let chat = Chat::new(self.project.clone(), &entries)?;
+        Some(Command::SaveChat(self.chat_id.clone()?, chat))
+    }
+
+    fn process(&mut self, msg: Msg) -> Vec<Command> {
         match msg {
             // Windows también avisa al soltar la tecla; eso se ignora.
             Msg::Input(Event::Key(key)) if key.kind != KeyEventKind::Release => {
@@ -271,6 +319,28 @@ impl App {
             } => self.handle_stream(id, provider, event),
             Msg::Tool { id, outcome } if id == self.request => self.handle_tool(outcome),
             Msg::Tool { .. } => vec![],
+            Msg::Chats(Ok((chats, damaged))) => {
+                self.selected_chat = self.selected_chat.min(chats.len().saturating_sub(1));
+                self.chats = chats;
+                if damaged > 0 {
+                    self.notice = Some(format!("No se han podido leer {damaged} charlas."));
+                }
+                vec![]
+            }
+            Msg::ChatOpened {
+                id,
+                result: Ok(opened),
+            } => {
+                self.open_chat(id, opened);
+                vec![]
+            }
+            Msg::Chats(Err(error))
+            | Msg::ChatOpened {
+                result: Err(error), ..
+            } => {
+                self.notice = Some(error);
+                vec![]
+            }
         }
     }
 
@@ -288,7 +358,7 @@ impl App {
         let code = match key.code {
             // En muchos portátiles las teclas F dependen de Fn: Alt+número
             // hace lo mismo.
-            KeyCode::Char(c @ '1'..='3') if key.modifiers == KeyModifiers::ALT => {
+            KeyCode::Char(c @ '1'..='4') if key.modifiers == KeyModifiers::ALT => {
                 KeyCode::F(c as u8 - b'0')
             }
             code => code,
@@ -296,17 +366,104 @@ impl App {
         match code {
             KeyCode::Tab => self.tab = self.tab.next(),
             KeyCode::BackTab => self.tab = self.tab.previous(),
-            KeyCode::F(number @ 1..=3) => self.tab = Tab::ALL[usize::from(number) - 1],
+            KeyCode::F(number @ 1..=4) => self.tab = Tab::ALL[usize::from(number) - 1],
             _ => {
                 return match self.tab {
                     Tab::Chat => self.handle_chat_key(code, control),
                     Tab::Usage => self.handle_usage_key(code),
                     Tab::Settings => self.handle_settings_key(code, control),
+                    Tab::Chats => self.handle_chats_key(code, control),
                 };
             }
         }
         self.notice = None;
+        self.delete_armed = None;
+        if self.tab == Tab::Chats {
+            return vec![Command::ListChats];
+        }
         vec![]
+    }
+
+    fn handle_chats_key(&mut self, code: KeyCode, control: bool) -> Vec<Command> {
+        let armed = self.delete_armed.take();
+        let last = self.chats.len().saturating_sub(1);
+        match code {
+            KeyCode::Up => self.selected_chat = self.selected_chat.saturating_sub(1),
+            KeyCode::Down => self.selected_chat = (self.selected_chat + 1).min(last),
+            KeyCode::Enter | KeyCode::Char('d') => {
+                let Some(chat) = self.chats.get(self.selected_chat) else {
+                    return vec![];
+                };
+                let id = chat.id.clone();
+                if code == KeyCode::Enter {
+                    return self.request_chat(id);
+                }
+                if !control {
+                    return vec![];
+                }
+                if armed.as_ref() == Some(&id) {
+                    return self.delete_chat(id);
+                }
+                self.notice = Some(format!(
+                    "Pulsa Ctrl+D otra vez para borrar «{}». No se puede deshacer.",
+                    chat.title
+                ));
+                self.delete_armed = Some(id);
+                return vec![];
+            }
+            _ => {}
+        }
+        self.notice = None;
+        vec![]
+    }
+
+    fn request_chat(&mut self, id: String) -> Vec<Command> {
+        if self.is_busy() {
+            self.notice =
+                Some("Hay una respuesta en marcha. Páralo antes en el chat (Esc).".into());
+            return vec![];
+        }
+        vec![Command::OpenChat(id)]
+    }
+
+    fn delete_chat(&mut self, id: String) -> Vec<Command> {
+        if self.chat_id.as_ref() == Some(&id) {
+            if self.is_busy() {
+                self.notice = Some("Esta charla está en uso ahora mismo.".into());
+                return vec![];
+            }
+            self.clear_conversation();
+        }
+        self.notice = Some("Charla borrada.".into());
+        vec![Command::DeleteChat(id), Command::ListChats]
+    }
+
+    fn open_chat(&mut self, id: String, opened: OpenedChat) {
+        // Pudo empezar otra respuesta mientras se cargaba.
+        if self.is_busy() {
+            return;
+        }
+        self.clear_conversation();
+        self.entries = opened.chat.messages;
+        self.chat_id = Some(id);
+        self.project = opened.folder;
+        self.tab = Tab::Chat;
+        if opened.is_folder_missing {
+            self.agent = false;
+            self.notice = Some(format!(
+                "La carpeta {} ya no existe. Sigues en {}.",
+                opened.chat.folder, self.project
+            ));
+        }
+    }
+
+    fn clear_conversation(&mut self) {
+        self.entries.clear();
+        self.chat_id = None;
+        self.scroll = 0;
+        self.notice = None;
+        self.suggestion = None;
+        self.failed.clear();
     }
 
     fn handle_chat_key(&mut self, code: KeyCode, control: bool) -> Vec<Command> {
@@ -485,14 +642,12 @@ impl App {
     }
 
     fn new_conversation(&mut self) -> Vec<Command> {
-        let commands = if self.is_busy() {
-            self.cancel()
-        } else {
-            vec![]
-        };
-        self.entries.clear();
-        self.scroll = 0;
-        self.notice = None;
+        let mut commands = vec![];
+        if self.is_busy() {
+            commands = self.cancel();
+            commands.extend(self.save_chat());
+        }
+        self.clear_conversation();
         commands
     }
 
@@ -502,18 +657,20 @@ impl App {
         }
         let question = self.input.take().trim().to_owned();
         self.push(Message::new(Role::User, question));
+        self.chat_id.get_or_insert_with(chats::new_id);
         self.steps = 0;
         self.request_reply()
     }
 
-    /// El agente se quedó a medias tras usar una herramienta.
+    /// El agente se quedó a medias tras usar una herramienta, o Brisa se cerró
+    /// antes de recibir la respuesta.
     fn can_resume(&self) -> bool {
         !self.is_busy()
             && self.input.text().trim().is_empty()
             && self
                 .entries
                 .last()
-                .is_some_and(|entry| entry.message.role == Role::Tool)
+                .is_some_and(|entry| matches!(entry.message.role, Role::Tool | Role::User))
     }
 
     fn resume(&mut self) -> Vec<Command> {
@@ -604,10 +761,7 @@ impl App {
 
     fn add_tool_result(&mut self, result: String) {
         if let Some(call) = self.pending.pop_front() {
-            self.push(Message {
-                tool_call_id: Some(call.id),
-                ..Message::new(Role::Tool, result)
-            });
+            self.entries.push(tool_result(&call, result));
         }
     }
 
@@ -888,6 +1042,16 @@ impl App {
     }
 }
 
+fn tool_result(call: &ToolCall, result: String) -> Entry {
+    Entry {
+        message: Message {
+            tool_call_id: Some(call.id.clone()),
+            ..Message::new(Role::Tool, result)
+        },
+        note: None,
+    }
+}
+
 pub fn missing_key(provider: Provider) -> String {
     if provider == Provider::Codex {
         return "No se encuentra Codex. Instálalo y ejecuta `codex login`.".into();
@@ -998,7 +1162,7 @@ mod tests {
     fn tabs_wrap_and_function_keys_select() {
         let mut app = ready();
         press(&mut app, KeyCode::BackTab);
-        assert_eq!(app.tab, Tab::Settings);
+        assert_eq!(app.tab, Tab::Chats);
         press(&mut app, KeyCode::Tab);
         assert_eq!(app.tab, Tab::Chat);
         press(&mut app, KeyCode::F(2));
@@ -1064,7 +1228,10 @@ mod tests {
         stream(&mut app, id, StreamEvent::Text("nas".into()));
         assert!(app.is_busy());
         let commands = stream(&mut app, id, StreamEvent::Done { truncated: false });
-        assert_eq!(commands, [Command::CheckKey(OPEN)]);
+        assert!(matches!(
+            commands[..],
+            [Command::CheckKey(OPEN), Command::SaveChat(..)]
+        ));
 
         write(&mut app, "más");
         let Some(Command::Send { messages, .. }) = press(&mut app, KeyCode::Enter).pop() else {
@@ -1278,7 +1445,10 @@ mod tests {
         let commands = press_with(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
         assert!(matches!(commands[..], [Command::RunAction { .. }]));
         let commands = outcome(&mut app, Outcome::Result("bien".into()));
-        assert!(matches!(commands[..], [Command::PrepareTool { .. }]));
+        assert!(matches!(
+            commands[..],
+            [Command::PrepareTool { .. }, Command::SaveChat(..)]
+        ));
 
         outcome(&mut app, needs_permission());
         let commands = press_with(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
@@ -1322,7 +1492,10 @@ mod tests {
         let mut app = ready();
         agent_with_calls(&mut app, 2);
         outcome(&mut app, needs_permission());
-        assert_eq!(press(&mut app, KeyCode::Esc), [Command::Cancel]);
+        assert!(matches!(
+            press(&mut app, KeyCode::Esc)[..],
+            [Command::Cancel, Command::SaveChat(..)]
+        ));
         assert!(!app.is_busy() && app.permission.is_none());
         let results = app.entries.iter().filter(|e| e.message.role == Role::Tool);
         assert_eq!(results.count(), 2);
@@ -1365,7 +1538,8 @@ mod tests {
         let mut app = ready();
         agent_with_calls(&mut app, 1);
         app.steps = MAX_STEPS;
-        assert!(outcome(&mut app, Outcome::Result("x".into())).is_empty());
+        let commands = outcome(&mut app, Outcome::Result("x".into()));
+        assert!(matches!(commands[..], [Command::SaveChat(..)]));
         assert!(!app.is_busy() && app.can_resume());
     }
 
@@ -1384,6 +1558,111 @@ mod tests {
                 ..
             }]
         ));
+    }
+
+    fn summary(id: &str) -> Summary {
+        Summary {
+            id: id.into(),
+            title: id.into(),
+            folder: "C:/x".into(),
+            updated: 0,
+            messages: 1,
+        }
+    }
+
+    fn opened(is_folder_missing: bool) -> OpenedChat {
+        let entry = |role, text: &str| Entry {
+            message: Message::new(role, text.into()),
+            note: None,
+        };
+        let entries = [entry(Role::User, "vieja"), entry(Role::Assistant, "sí")];
+        OpenedChat {
+            chat: Chat::new("C:/otra".into(), &entries).unwrap(),
+            folder: "C:/otra".into(),
+            is_folder_missing,
+        }
+    }
+
+    #[test]
+    fn every_question_of_a_chat_goes_to_the_same_file() {
+        let mut app = ready();
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let id = ask(&mut app);
+            stream(&mut app, id, StreamEvent::Text("a".into()));
+            let commands = stream(&mut app, id, StreamEvent::Done { truncated: false });
+            let Some(Command::SaveChat(id, _)) = commands.last() else {
+                panic!("no se ha guardado: {commands:?}");
+            };
+            ids.push(id.clone());
+        }
+        assert_eq!(ids[0], ids[1]);
+        press_with(&mut app, KeyCode::Char('n'), KeyModifiers::CONTROL);
+        assert!(app.chat_id.is_none() && app.save_chat().is_none());
+    }
+
+    #[test]
+    fn closing_halfway_saves_a_usable_chat() {
+        let mut app = ready();
+        agent_with_calls(&mut app, 2);
+        let Some(Command::SaveChat(_, chat)) = app.save_chat() else {
+            panic!("no se ha guardado");
+        };
+        let results = chat
+            .messages
+            .iter()
+            .filter(|e| e.message.role == Role::Tool);
+        assert_eq!(results.count(), 2);
+    }
+
+    #[test]
+    fn opens_a_chat_with_its_folder() {
+        let mut app = ready();
+        assert_eq!(press(&mut app, KeyCode::F(4)), [Command::ListChats]);
+        let list = vec![summary("1"), summary("2")];
+        app.handle(Msg::Chats(Ok((list, 0))));
+        press(&mut app, KeyCode::Down);
+        let commands = press(&mut app, KeyCode::Enter);
+        assert_eq!(commands, [Command::OpenChat("2".into())]);
+
+        app.agent = true;
+        for (is_missing, agent) in [(false, true), (true, false)] {
+            app.handle(Msg::ChatOpened {
+                id: "2".into(),
+                result: Ok(opened(is_missing)),
+            });
+            assert_eq!((app.tab, app.agent), (Tab::Chat, agent));
+            assert_eq!((app.project.as_str(), app.entries.len()), ("C:/otra", 2));
+        }
+        ask(&mut app);
+        assert_eq!(app.chat_id.as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn does_not_open_another_chat_while_answering() {
+        let mut app = ready();
+        ask(&mut app);
+        app.chats = vec![summary("1")];
+        app.tab = Tab::Chats;
+        assert!(press(&mut app, KeyCode::Enter).is_empty());
+        app.handle(Msg::ChatOpened {
+            id: "1".into(),
+            result: Ok(opened(false)),
+        });
+        assert_eq!(app.entries[0].message.content, "hola");
+    }
+
+    #[test]
+    fn deleting_a_chat_needs_two_presses_in_a_row() {
+        let mut app = ready();
+        app.chats = vec![summary("1"), summary("2")];
+        app.tab = Tab::Chats;
+        let delete = |app: &mut App| press_with(app, KeyCode::Char('d'), KeyModifiers::CONTROL);
+        assert!(delete(&mut app).is_empty());
+        press(&mut app, KeyCode::Down);
+        assert!(delete(&mut app).is_empty());
+        let commands = delete(&mut app);
+        assert_eq!(commands[0], Command::DeleteChat("2".into()));
     }
 
     #[test]

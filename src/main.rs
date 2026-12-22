@@ -1,4 +1,5 @@
 mod app;
+mod chats;
 mod codex;
 mod editor;
 mod files;
@@ -10,7 +11,7 @@ mod usage;
 
 use std::{
     env, io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -20,7 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use app::{App, Command, KeyStatus, Msg};
+use app::{App, Command, KeyStatus, Msg, OpenedChat};
 use provider::{ChatRequest, Client, KeyInfo, Provider, StreamEvent, ToolUse};
 use ratatui::{
     DefaultTerminal,
@@ -59,11 +60,16 @@ fn project_root() -> io::Result<PathBuf> {
     }
 }
 
+/// Ruta sin el prefijo técnico que añade Windows.
+fn shown(path: &Path) -> String {
+    path.display().to_string().replace(r"\\?\", "")
+}
+
 /// Espera bloqueada a que haya algo que hacer: en reposo no consume CPU.
 fn run(terminal: &mut DefaultTerminal, root: PathBuf) -> io::Result<()> {
     let (sender, receiver) = mpsc::channel();
     let mut app = App::new(store::load_state(), store::load_usage());
-    app.project = root.display().to_string().replace(r"\\?\", "");
+    app.project = shown(&root);
     let mut worker = Worker::new(sender.clone(), root);
     for provider in Provider::ALL {
         worker.run(Command::CheckKey(provider), &mut app);
@@ -92,6 +98,10 @@ fn run(terminal: &mut DefaultTerminal, root: PathBuf) -> io::Result<()> {
                 worker.run(command, &mut app);
             }
         }
+    }
+    // Cerrar a mitad de una respuesta no debe perder la conversación.
+    if let Some(command) = app.save_chat() {
+        worker.run(command, &mut app);
     }
     Ok(())
 }
@@ -151,6 +161,22 @@ impl Worker {
         let client = Arc::clone(&self.client);
         let sender = self.sender.clone();
         thread::spawn(move || task(&client, &sender));
+    }
+
+    /// Carga la charla y pasa a trabajar en su carpeta, si todavía existe.
+    fn open_chat(&mut self, id: &str) -> io::Result<OpenedChat> {
+        let chat = store::load_chat(id)?;
+        let folder = Path::new(&chat.folder).canonicalize();
+        let folder = folder.ok().filter(|folder| folder.is_dir());
+        let is_folder_missing = folder.is_none();
+        if let Some(folder) = folder {
+            self.root = Arc::new(folder);
+        }
+        Ok(OpenedChat {
+            chat,
+            folder: shown(&self.root),
+            is_folder_missing,
+        })
     }
 
     fn run(&mut self, command: Command, app: &mut App) {
@@ -266,6 +292,27 @@ impl Worker {
                     let outcome = Outcome::Result(tools::execute(&root, action, &cancelled));
                     send(sender, Msg::Tool { id, outcome });
                 });
+            }
+            Command::SaveChat(id, chat) => {
+                if let Err(error) = store::save_chat(&id, &chat) {
+                    app.notice = Some(format!("No se ha podido guardar la charla: {error}"));
+                }
+            }
+            Command::ListChats => self.spawn(|_, sender| {
+                let chats = store::list_chats()
+                    .map_err(|error| format!("No se han podido leer las charlas: {error}"));
+                send(sender, Msg::Chats(chats));
+            }),
+            Command::OpenChat(id) => {
+                let result = self
+                    .open_chat(&id)
+                    .map_err(|error| format!("No se ha podido abrir la charla: {error}"));
+                send(&self.sender, Msg::ChatOpened { id, result });
+            }
+            Command::DeleteChat(id) => {
+                if let Err(error) = store::delete_chat(&id) {
+                    app.notice = Some(format!("No se ha podido borrar la charla: {error}"));
+                }
             }
             Command::SaveState(state) => {
                 if let Err(error) = store::save_state(&state) {

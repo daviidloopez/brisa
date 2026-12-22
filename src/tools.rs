@@ -248,6 +248,11 @@ fn read_file(
     Ok(output)
 }
 
+/// Indica si la herramienta lee un archivo con posibles secretos.
+pub fn reads_secret(call: &ToolCall) -> bool {
+    call.function.name == "read_file" && arguments(call)["path"].as_str().is_some_and(is_secret)
+}
+
 pub fn is_secret(name: &str) -> bool {
     let name = name.to_lowercase();
     let file = name.rsplit(['/', '\\']).next().unwrap_or_default();

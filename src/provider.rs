@@ -169,7 +169,7 @@ pub struct KeyInfo {
     pub codex: Option<codex::Limits>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
     System,
@@ -178,16 +178,22 @@ pub enum Role {
     Tool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ToolKind {
+    Function,
+}
+
 /// Petición de la IA para usar una herramienta.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolCall {
     pub id: String,
     #[serde(rename = "type")]
-    kind: &'static str,
+    kind: ToolKind,
     pub function: Function,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Function {
     pub name: String,
     /// Objeto JSON en forma de texto; siempre válido.
@@ -199,7 +205,7 @@ impl ToolCall {
         let is_object = serde_json::from_str::<Map<String, Value>>(arguments).is_ok();
         Self {
             id: id.into(),
-            kind: "function",
+            kind: ToolKind::Function,
             function: Function {
                 name: name.into(),
                 arguments: if is_object { arguments } else { "{}" }.into(),
@@ -218,14 +224,14 @@ pub enum ToolUse {
     Allowed,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Message {
     pub role: Role,
     pub content: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCall>,
     /// Petición a la que responde un mensaje de tipo `Tool`.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
 }
 

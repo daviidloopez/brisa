@@ -2,7 +2,11 @@ use std::{fs, io, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{provider::Provider, usage::History};
+use crate::{
+    chats::{Chat, Summary},
+    provider::Provider,
+    usage::History,
+};
 
 const SERVICE: &str = "brisa";
 
@@ -89,6 +93,51 @@ pub fn load_usage() -> History {
 
 pub fn save_usage(history: &History) -> io::Result<()> {
     write_json(USAGE_FILE, history)
+}
+
+const CHATS_FOLDER: &str = "chats";
+
+fn chat_file(id: &str) -> String {
+    format!("{CHATS_FOLDER}/{id}.json")
+}
+
+pub fn save_chat(id: &str, chat: &Chat) -> io::Result<()> {
+    write_json(&chat_file(id), chat)
+}
+
+pub fn load_chat(id: &str) -> io::Result<Chat> {
+    let bytes = fs::read(data_path(&chat_file(id))?)?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+pub fn delete_chat(id: &str) -> io::Result<()> {
+    fs::remove_file(data_path(&chat_file(id))?)
+}
+
+/// Conversaciones guardadas, de la más reciente a la más antigua, y cuántos
+/// archivos no se han podido leer.
+pub fn list_chats() -> io::Result<(Vec<Summary>, usize)> {
+    let entries = match fs::read_dir(data_path(CHATS_FOLDER)?) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((vec![], 0)),
+        entries => entries?,
+    };
+    let mut chats = Vec::new();
+    let mut damaged = 0;
+    for path in entries.flatten().map(|entry| entry.path()) {
+        if path.extension().is_none_or(|extension| extension != "json") {
+            continue;
+        }
+        let id = path.file_stem().and_then(|stem| stem.to_str());
+        let summary = fs::read(&path)
+            .ok()
+            .and_then(|bytes| Summary::parse(id?, &bytes));
+        match summary {
+            Some(summary) => chats.push(summary),
+            None => damaged += 1,
+        }
+    }
+    chats.sort_by_key(|chat| std::cmp::Reverse(chat.updated));
+    Ok((chats, damaged))
 }
 
 fn write_json(name: &str, value: &impl Serialize) -> io::Result<()> {
