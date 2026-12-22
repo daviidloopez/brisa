@@ -62,6 +62,8 @@ Con `/agent`, la IA puede trabajar en la carpeta donde abriste Brisa, o en la qu
 - **Sin preguntar:** listar, leer y buscar en los archivos del proyecto. Lo que lee se envía a la IA que hayas elegido.
 - **Con tu permiso, una a una:** cambiar archivos, ejecutar comandos de PowerShell y leer archivos que suelen tener secretos, como `.env`.
 - Los cambios de archivos no pueden salir del proyecto ni tocar `.git`. Un comando que permitas sí puede hacerlo: léelo antes.
+- Los comandos no tienen límite de tiempo, para poder exportar vídeos con [FFmpeg](https://ffmpeg.org). Ves cuánto llevan y `Esc` los detiene.
+- La IA tiene instrucciones de no sobrescribir vídeos, audios ni imágenes, y Brisa avisa si un comando de FFmpeg puede hacerlo. Aun así, guarda copia de los originales.
 - Se detiene cada 20 pasos para no agotar el cupo gratuito.
 
 ## Codex con tu cuenta de ChatGPT
