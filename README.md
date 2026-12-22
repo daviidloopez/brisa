@@ -1,6 +1,6 @@
 # Brisa
 
-App de terminal ligera, escrita en Rust, para tener todas las IAs gratuitas desde un mismo sitio.
+App de terminal ligera, escrita en Rust, para tener varias IAs gratuitas desde un mismo sitio.
 
 > **Fase beta.** Ya se puede usar a diario, pero puede tener fallos y cambiar entre versiones. Permite chatear con modelos gratuitos de OpenRouter, NVIDIA y Groq, usar tu cuenta de ChatGPT con Codex, y trabajar en tus archivos con un agente.
 >
