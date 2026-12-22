@@ -10,9 +10,11 @@ use similar::{ChangeTag, TextDiff};
 
 use crate::{
     app::{Activity, App, KeyStatus, Tab},
-    bridge::{Change, Reply, Site},
+    bridge::{Reply, Site},
     editor::Editor,
+    files::Change,
     provider::{KeyInfo, Provider, Role},
+    tools::{self, Action},
     usage,
 };
 
@@ -47,9 +49,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     let help = match app.tab {
         _ if app.picker.is_some() => "↑↓: elegir · Intro: usar · Esc: cerrar",
+        Tab::Chat if app.permission.is_some() => {
+            "Ctrl+Y: permitir · Ctrl+X: rechazar · Esc: detener · ↑↓: ver todo"
+        }
         Tab::Chat if app.is_busy() => "Esc: detener · ↑↓: desplazar · Ctrl+C: salir",
         Tab::Chat => {
-            "Intro: enviar · Ctrl+O: modelo · Ctrl+N: nuevo chat · ↑↓: desplazar · Ctrl+C: salir"
+            "Intro: enviar · Ctrl+G: modo agente · Ctrl+O: modelo · Ctrl+N: nuevo chat · Ctrl+C: salir"
         }
         Tab::Usage => "r: actualizar · Tab: cambiar pestaña · Ctrl+C: salir",
         Tab::Settings => {
@@ -69,9 +74,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 }
 
 fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
+    if app.permission.is_some() {
+        draw_permission(frame, app, area);
+        return;
+    }
     let history = draw_input(frame, app, &app.input, area);
     let model = app.state.model.as_deref().unwrap_or("sin modelo");
-    let title = format!(" {} · {model} ", app.state.provider.name());
+    let mode = if app.agent { "AGENTE · " } else { "" };
+    let title = format!(" {mode}{} · {model} ", app.state.provider.name());
     let block = Block::bordered().title(title);
     let inner = block.inner(history);
     let content = Paragraph::new(conversation(app)).wrap(Wrap { trim: false });
@@ -82,6 +92,74 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
     let offset = u16::try_from(overflow - scroll).unwrap_or(u16::MAX);
     frame.render_widget(content.scroll((offset, 0)).block(block), history);
     app.scroll = scroll;
+}
+
+fn draw_permission(frame: &mut Frame, app: &mut App, area: Rect) {
+    let Some(action) = &app.permission else {
+        return;
+    };
+    let (title, text) = match action {
+        Action::Write(change) => ("¿Permitir este cambio?", diff(std::slice::from_ref(change))),
+        Action::Run(command) => {
+            let mut text = Text::from(vec![
+                Line::from("Se ejecutará en PowerShell con tus permisos:"),
+                "".into(),
+            ]);
+            text.extend(plain(command).bold());
+            text.push_line("");
+            text.push_line(
+                "Puede afectar a cosas fuera del proyecto. Si no lo entiendes, recházalo.".yellow(),
+            );
+            ("¿Permitir este comando?", text)
+        }
+        Action::ReadSecret { name, .. } => (
+            "¿Permitir leer este archivo?",
+            Text::from(vec![
+                Line::from(visible(name).bold()),
+                "".into(),
+                "Puede contener contraseñas o claves, y su contenido se enviaría a la IA."
+                    .yellow()
+                    .into(),
+            ]),
+        ),
+    };
+    app.permission_scroll = draw_scrolled(frame, title, text, app.permission_scroll, area);
+}
+
+/// Dibuja un texto desde arriba, avisa si queda más y devuelve la posición
+/// corregida.
+fn draw_scrolled(frame: &mut Frame, title: &str, text: Text, scroll: usize, area: Rect) -> usize {
+    let block = Block::bordered().border_style(Style::new().fg(ACCENT));
+    let inner = block.inner(area);
+    let content = Paragraph::new(text).wrap(Wrap { trim: false });
+    let overflow = content
+        .line_count(inner.width)
+        .saturating_sub(usize::from(inner.height));
+    let scroll = scroll.min(overflow);
+    let more = if scroll < overflow {
+        "— hay más abajo ↓ "
+    } else {
+        ""
+    };
+    let block = block.title(format!(" {title} {more}"));
+    let offset = u16::try_from(scroll).unwrap_or(u16::MAX);
+    frame.render_widget(content.scroll((offset, 0)).block(block), area);
+    scroll
+}
+
+/// Hace visibles los caracteres que podrían ocultar parte de un texto.
+fn visible(line: &str) -> String {
+    line.replace('\t', "    ")
+        .chars()
+        .map(|c| match c {
+            '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{feff}' => '\u{fffd}',
+            c if c.is_control() => '\u{fffd}',
+            c => c,
+        })
+        .collect()
 }
 
 /// Dibuja la caja de texto abajo y devuelve el espacio que queda libre.
@@ -125,28 +203,17 @@ fn draw_bridge(frame: &mut Frame, app: &mut App, area: Rect) {
         return;
     };
     let (title, text) = match reply {
-        Reply::Text(text) => (" Respuesta (sin cambios en archivos) ", plain(text)),
+        Reply::Text(text) => ("Respuesta (sin cambios en archivos)", plain(text)),
         Reply::Changes(changes) => (
-            " Cambios propuestos: aún no se ha guardado nada ",
+            "Cambios propuestos: aún no se ha guardado nada",
             diff(changes),
         ),
     };
-    let block = Block::bordered().title(title);
-    let inner = block.inner(area);
-    let content = Paragraph::new(text).wrap(Wrap { trim: false });
-    let overflow = content
-        .line_count(inner.width)
-        .saturating_sub(usize::from(inner.height));
-    let scroll = app.bridge.scroll.min(overflow);
-    let offset = u16::try_from(scroll).unwrap_or(u16::MAX);
-    frame.render_widget(content.scroll((offset, 0)).block(block), area);
-    app.bridge.scroll = scroll;
+    app.bridge.scroll = draw_scrolled(frame, title, text, app.bridge.scroll, area);
 }
 
 fn plain(text: &str) -> Text<'static> {
-    text.lines()
-        .map(|line| Line::from(line.replace('\t', "    ")))
-        .collect()
+    text.lines().map(|line| Line::from(visible(line))).collect()
 }
 
 fn diff(changes: &[Change]) -> Text<'static> {
@@ -157,13 +224,17 @@ fn diff(changes: &[Change]) -> Text<'static> {
         } else {
             "Crea"
         };
-        text.push_line(format!("{kind} {}", change.name).fg(ACCENT).bold());
+        text.push_line(
+            format!("{kind} {}", visible(&change.name))
+                .fg(ACCENT)
+                .bold(),
+        );
         let old = change.old.as_deref().unwrap_or_default();
         let diff = TextDiff::from_lines(old, change.new.as_str());
         for group in diff.grouped_ops(3) {
             text.push_line("···".dark_gray());
             for line in group.iter().flat_map(|op| diff.iter_changes(op)) {
-                let value = line.value().trim_end().replace('\t', "    ");
+                let value = visible(line.value().trim_end_matches(['\r', '\n']));
                 text.push_line(match line.tag() {
                     ChangeTag::Delete => format!("- {value}").red(),
                     ChangeTag::Insert => format!("+ {value}").green(),
@@ -195,12 +266,22 @@ fn conversation(app: &App) -> Text<'_> {
         return text;
     }
     for entry in &app.entries {
-        text.push_line(match entry.message.role {
-            Role::User => "Tú".green().bold(),
-            Role::Assistant => "IA".fg(ACCENT).bold(),
-        });
+        match entry.message.role {
+            Role::User => text.push_line("Tú".green().bold()),
+            Role::Assistant => text.push_line("IA".fg(ACCENT).bold()),
+            Role::System => continue,
+            Role::Tool => {
+                // El resultado completo es para la IA; aquí basta un resumen.
+                let first = entry.message.content.lines().next().unwrap_or_default();
+                text.push_line(format!("  ↳ {}", visible(first)).dark_gray());
+                continue;
+            }
+        }
         for line in entry.message.content.lines() {
             text.push_line(line.replace('\t', "    "));
+        }
+        for call in &entry.message.tool_calls {
+            text.push_line(format!("→ {}", visible(&tools::describe(call))).fg(ACCENT));
         }
         if let Some(note) = &entry.note {
             text.push_line(note.as_str().yellow());
@@ -212,6 +293,7 @@ fn conversation(app: &App) -> Text<'_> {
         Activity::Waiting => "Esperando respuesta…",
         Activity::Thinking => "Pensando…",
         Activity::Writing => "Escribiendo…",
+        Activity::UsingTools => "Trabajando…",
     };
     let seconds = app.sent_at.map_or(0, |sent| sent.elapsed().as_secs());
     text.push_line(format!("{status} {seconds} s").dark_gray());
@@ -400,10 +482,7 @@ mod tests {
 
     fn reply(app: &mut App, content: String) {
         app.entries.push(Entry {
-            message: Message {
-                role: Role::Assistant,
-                content,
-            },
+            message: Message::new(Role::Assistant, content),
             note: None,
         });
     }
@@ -431,6 +510,18 @@ mod tests {
         app.scroll = 10_000;
         assert!(render(&mut app, 60, 20).contains("línea 0."));
         assert!(app.scroll < 200);
+    }
+
+    #[test]
+    fn permission_shows_the_whole_command() {
+        let mut app = app();
+        let command = format!("{}\u{202e}borra", "echo hola\n".repeat(50));
+        app.permission = Some(Action::Run(command));
+        let screen = render(&mut app, 80, 20);
+        assert!(screen.contains("¿Permitir este comando?") && screen.contains("hay más abajo"));
+        app.permission_scroll = 10_000;
+        let screen = render(&mut app, 80, 20);
+        assert!(screen.contains("\u{fffd}borra") && !screen.contains("hay más abajo"));
     }
 
     #[test]

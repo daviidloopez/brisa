@@ -1,16 +1,22 @@
-use std::time::Instant;
+use std::{collections::VecDeque, time::Instant};
 
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::{
-    bridge::{Change, Reply, Site},
+    bridge::{Reply, Site},
     editor::Editor,
-    provider::{Failure, KeyInfo, Limits, Message, Model, Provider, Role, StreamEvent},
+    files::Change,
+    provider::{
+        Failure, KeyInfo, Limits, Message, Model, Provider, Role, StreamEvent, ToolCall, ToolUse,
+    },
     store::State,
+    tools::{self, Action, Outcome},
     usage::{self, Count, History},
 };
 
 const PREFERRED_MODEL: &str = "z-ai/glm-5.3:free";
+/// Peticiones seguidas que puede hacer el agente antes de pararse.
+const MAX_STEPS: usize = 20;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tab {
@@ -67,6 +73,10 @@ pub enum Msg {
         provider: Provider,
         event: StreamEvent,
     },
+    Tool {
+        id: u64,
+        outcome: Outcome,
+    },
     BridgeSent(Site, Result<(), String>),
     BridgeReply(Result<Reply, String>),
     BridgeApplied(Result<usize, String>),
@@ -84,6 +94,17 @@ pub enum Command {
         provider: Provider,
         model: String,
         messages: Vec<Message>,
+        tools: ToolUse,
+    },
+    /// Hace lo que solo lee, o prepara lo que necesita permiso.
+    PrepareTool {
+        id: u64,
+        call: ToolCall,
+    },
+    /// Ejecuta una acción permitida por el usuario.
+    RunAction {
+        id: u64,
+        action: Action,
     },
     Cancel,
     SaveState(State),
@@ -113,6 +134,7 @@ pub enum Activity {
     Waiting,
     Thinking,
     Writing,
+    UsingTools,
 }
 
 pub struct App {
@@ -129,6 +151,14 @@ pub struct App {
     pub input: Editor,
     pub entries: Vec<Entry>,
     pub activity: Activity,
+    /// En modo agente, la IA puede usar herramientas.
+    pub agent: bool,
+    /// Acción que espera el permiso del usuario.
+    pub permission: Option<Action>,
+    pub permission_scroll: usize,
+    /// Herramientas pedidas en la última respuesta y aún sin resultado.
+    pending: VecDeque<ToolCall>,
+    steps: usize,
     pub sent_at: Option<Instant>,
     pub notice: Option<String>,
     /// Líneas desplazadas hacia arriba desde el final del chat.
@@ -161,6 +191,11 @@ impl App {
             input: Editor::default(),
             entries: Vec::new(),
             activity: Activity::Idle,
+            agent: false,
+            permission: None,
+            permission_scroll: 0,
+            pending: VecDeque::new(),
+            steps: 0,
             sent_at: None,
             notice: None,
             scroll: 0,
@@ -244,6 +279,8 @@ impl App {
                 provider,
                 event,
             } => self.handle_stream(id, provider, event),
+            Msg::Tool { id, outcome } if id == self.request => self.handle_tool(outcome),
+            Msg::Tool { .. } => vec![],
             Msg::BridgeSent(site, Ok(())) => {
                 self.notice = Some(format!(
                     "Copiado. Pega en {} con Ctrl+V, copia su respuesta y vuelve para pulsar Ctrl+L.",
@@ -300,17 +337,53 @@ impl App {
     }
 
     fn handle_chat_key(&mut self, code: KeyCode, control: bool) -> Vec<Command> {
+        if self.permission.is_some() {
+            return self.handle_permission_key(code, control);
+        }
         match code {
+            KeyCode::Char('g') if control && !self.is_busy() => {
+                self.agent = !self.agent;
+                self.notice = None;
+            }
             KeyCode::Char('o') if control => return self.open_picker(),
             KeyCode::Char('n') if control => return self.new_conversation(),
             KeyCode::Char('r') if control => return self.use_suggestion(),
             KeyCode::Esc if self.is_busy() => return self.cancel(),
+            KeyCode::Enter if self.can_resume() => return self.resume(),
             KeyCode::Enter => return self.send(),
             KeyCode::Up => self.scroll += 1,
             KeyCode::Down => self.scroll = self.scroll.saturating_sub(1),
             KeyCode::PageUp => self.scroll += 10,
             KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(10),
             _ => edit(&mut self.input, code, control),
+        }
+        vec![]
+    }
+
+    /// Usa combinaciones con Ctrl para que no se pueda aceptar sin querer
+    /// mientras se escribe.
+    fn handle_permission_key(&mut self, code: KeyCode, control: bool) -> Vec<Command> {
+        match code {
+            KeyCode::Char('y') if control => {
+                let Some(action) = self.permission.take() else {
+                    return vec![];
+                };
+                let id = self.request;
+                return vec![Command::RunAction { id, action }];
+            }
+            KeyCode::Char('x') if control => {
+                self.permission = None;
+                return self.tool_finished(
+                    "El usuario ha rechazado esta acción. No la repitas: propón otra cosa o pregunta."
+                        .into(),
+                );
+            }
+            KeyCode::Esc => return self.cancel(),
+            KeyCode::Up => self.permission_scroll = self.permission_scroll.saturating_sub(1),
+            KeyCode::Down => self.permission_scroll += 1,
+            KeyCode::PageUp => self.permission_scroll = self.permission_scroll.saturating_sub(10),
+            KeyCode::PageDown => self.permission_scroll += 10,
+            _ => {}
         }
         vec![]
     }
@@ -449,7 +522,11 @@ impl App {
             return vec![];
         };
         let mut commands = vec![self.select(provider, model)];
-        commands.extend(self.send());
+        commands.extend(if self.can_resume() {
+            self.resume()
+        } else {
+            self.send()
+        });
         commands
     }
 
@@ -466,30 +543,72 @@ impl App {
     }
 
     fn send(&mut self) -> Vec<Command> {
-        if self.is_busy() || self.input.text().trim().is_empty() {
+        if self.is_busy() || self.input.text().trim().is_empty() || !self.is_ready() {
             return vec![];
         }
+        let question = self.input.take().trim().to_owned();
+        self.push(Message::new(Role::User, question));
+        self.steps = 0;
+        self.request_reply()
+    }
+
+    /// El agente se quedó a medias tras usar una herramienta.
+    fn can_resume(&self) -> bool {
+        !self.is_busy()
+            && self.input.text().trim().is_empty()
+            && self
+                .entries
+                .last()
+                .is_some_and(|entry| entry.message.role == Role::Tool)
+    }
+
+    fn resume(&mut self) -> Vec<Command> {
+        if !self.is_ready() {
+            return vec![];
+        }
+        self.steps = 0;
+        self.request_reply()
+    }
+
+    /// Comprueba que se puede enviar; si no, explica por qué.
+    fn is_ready(&mut self) -> bool {
         let provider = self.state.provider;
         if self.is_locked(provider) {
             self.notice = Some("OpenRouter está bloqueado. Revisa Ajustes (F3).".into());
-            return vec![];
+            return false;
         }
         if !self.has_key(provider) {
             self.notice = Some(missing_key(provider));
-            return vec![];
+            return false;
         }
-        let Some(model) = self.state.model.clone() else {
+        if self.state.model.is_none() {
             self.notice = Some("Elige un modelo con Ctrl+O.".into());
+            return false;
+        }
+        true
+    }
+
+    fn request_reply(&mut self) -> Vec<Command> {
+        let provider = self.state.provider;
+        let Some(model) = self.state.model.clone() else {
             return vec![];
         };
-        self.push(Role::User, self.input.text().trim().to_owned());
-        self.input.take();
-        let messages = self
+        let has_tools = self
             .entries
             .iter()
-            .map(|entry| entry.message.clone())
-            .collect();
-        self.push(Role::Assistant, String::new());
+            .any(|entry| entry.message.role == Role::Tool);
+        let tools = match (self.agent, has_tools) {
+            (true, _) => ToolUse::Allowed,
+            (false, true) => ToolUse::Forbidden,
+            (false, false) => ToolUse::None,
+        };
+        let system = self
+            .agent
+            .then(|| Message::new(Role::System, tools::system_prompt().into()));
+        let history = self.entries.iter().map(|entry| entry.message.clone());
+        let messages = system.into_iter().chain(history).collect();
+        self.push(Message::new(Role::Assistant, String::new()));
+        self.steps += 1;
         self.request += 1;
         self.activity = Activity::Waiting;
         self.sent_at = Some(Instant::now());
@@ -501,19 +620,77 @@ impl App {
             provider,
             model,
             messages,
+            tools,
         }]
     }
 
-    fn push(&mut self, role: Role, content: String) {
+    fn push(&mut self, message: Message) {
         self.entries.push(Entry {
-            message: Message { role, content },
+            message,
             note: None,
         });
+    }
+
+    fn handle_tool(&mut self, outcome: Outcome) -> Vec<Command> {
+        match outcome {
+            Outcome::Result(text) => self.tool_finished(text),
+            Outcome::NeedsPermission(action) => {
+                self.permission = Some(action);
+                self.permission_scroll = 0;
+                vec![]
+            }
+        }
+    }
+
+    /// Anota el resultado y pasa a la siguiente herramienta o a la IA.
+    fn tool_finished(&mut self, result: String) -> Vec<Command> {
+        self.add_tool_result(result);
+        self.next_tool()
+    }
+
+    fn add_tool_result(&mut self, result: String) {
+        if let Some(call) = self.pending.pop_front() {
+            self.push(Message {
+                tool_call_id: Some(call.id),
+                ..Message::new(Role::Tool, result)
+            });
+        }
+    }
+
+    fn next_tool(&mut self) -> Vec<Command> {
+        if let Some(call) = self.pending.front() {
+            self.activity = Activity::UsingTools;
+            return vec![Command::PrepareTool {
+                id: self.request,
+                call: call.clone(),
+            }];
+        }
+        if self.steps >= MAX_STEPS {
+            self.activity = Activity::Idle;
+            self.notice = Some(format!(
+                "El agente se ha parado tras {MAX_STEPS} pasos para no gastar tu cupo. Pulsa Intro para continuar."
+            ));
+            return vec![];
+        }
+        self.request_reply()
     }
 
     fn cancel(&mut self) -> Vec<Command> {
         // Lo que aún llegue de esta petición se descartará por su número.
         self.request += 1;
+        if !self.pending.is_empty() {
+            // Cada herramienta pedida necesita una respuesta en el historial.
+            while !self.pending.is_empty() {
+                self.add_tool_result(
+                    "Detenido por el usuario; puede haberse hecho en parte.".into(),
+                );
+            }
+            self.permission = None;
+            self.activity = Activity::Idle;
+            self.notice =
+                Some("Agente detenido. Escribe qué hacer, o pulsa Intro para continuar.".into());
+            return vec![Command::Cancel];
+        }
         self.finish_with_failure(Failure {
             message: "Respuesta detenida.".into(),
             try_another: true,
@@ -573,6 +750,19 @@ impl App {
                     entry.message.content.push_str(&text);
                 }
                 vec![]
+            }
+            StreamEvent::ToolCalls(calls) => {
+                if let Some(entry) = self.entries.last_mut() {
+                    entry.message.tool_calls = calls.clone();
+                    self.pending = calls.into();
+                }
+                vec![]
+            }
+            StreamEvent::Done { .. } if !self.pending.is_empty() => {
+                self.failed.clear();
+                let mut commands = refresh_key(provider);
+                commands.extend(self.next_tool());
+                commands
             }
             StreamEvent::Done { truncated } => {
                 let empty = self
@@ -643,6 +833,14 @@ impl App {
             Some(entry) if !entry.message.content.is_empty() => entry.note = Some(error),
             _ => {
                 self.entries.pop();
+                let after_tool = self
+                    .entries
+                    .last()
+                    .is_some_and(|entry| entry.message.role == Role::Tool);
+                if after_tool {
+                    self.notice = Some(format!("{error} Intro: continuar donde iba."));
+                    return;
+                }
                 if let Some(question) = self.entries.pop()
                     && self.input.text().is_empty()
                 {
@@ -1056,6 +1254,128 @@ mod tests {
         assert_eq!(app.state.model.as_deref(), Some("g/1"));
         app.handle(Msg::KeyDeleted(Provider::Groq, Ok(())));
         assert_eq!(app.available_models().count(), 0);
+    }
+
+    /// Pregunta en modo agente y recibe las peticiones de herramientas.
+    fn agent_with_calls(app: &mut App, count: usize) -> Vec<Command> {
+        press_with(app, KeyCode::Char('g'), KeyModifiers::CONTROL);
+        let id = ask(app);
+        let calls = (0..count)
+            .map(|n| ToolCall::new(&n.to_string(), "run_command", "{}"))
+            .collect();
+        stream(app, id, StreamEvent::ToolCalls(calls));
+        stream(app, id, StreamEvent::Done { truncated: false })
+    }
+
+    fn outcome(app: &mut App, outcome: Outcome) -> Vec<Command> {
+        let id = app.request;
+        app.handle(Msg::Tool { id, outcome })
+    }
+
+    fn needs_permission() -> Outcome {
+        Outcome::NeedsPermission(Action::Run("dir".into()))
+    }
+
+    #[test]
+    fn agent_asks_before_acting_and_returns_the_results() {
+        let mut app = ready();
+        let commands = agent_with_calls(&mut app, 2);
+        assert!(matches!(commands[..], [_, Command::PrepareTool { .. }]));
+        assert!(outcome(&mut app, needs_permission()).is_empty());
+
+        // Escribir o pulsar Intro no concede el permiso.
+        for code in [KeyCode::Enter, KeyCode::Char('y'), KeyCode::Char('s')] {
+            assert!(press(&mut app, code).is_empty());
+            assert!(app.permission.is_some());
+        }
+        let commands = press_with(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
+        assert!(matches!(commands[..], [Command::RunAction { .. }]));
+        let commands = outcome(&mut app, Outcome::Result("bien".into()));
+        assert!(matches!(commands[..], [Command::PrepareTool { .. }]));
+
+        outcome(&mut app, needs_permission());
+        let commands = press_with(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        let [
+            Command::Send {
+                messages, tools, ..
+            },
+        ] = &commands[..]
+        else {
+            panic!("se esperaba un envío: {commands:?}");
+        };
+        assert_eq!(*tools, ToolUse::Allowed);
+        assert_eq!(messages[0].role, Role::System);
+        assert_eq!(messages[3].tool_call_id.as_deref(), Some("0"));
+        assert!(messages[4].content.contains("rechazado"));
+    }
+
+    #[test]
+    fn stopping_the_agent_answers_every_call_and_can_resume() {
+        let mut app = ready();
+        agent_with_calls(&mut app, 2);
+        outcome(&mut app, needs_permission());
+        assert_eq!(press(&mut app, KeyCode::Esc), [Command::Cancel]);
+        assert!(!app.is_busy() && app.permission.is_none());
+        let results = app.entries.iter().filter(|e| e.message.role == Role::Tool);
+        assert_eq!(results.count(), 2);
+        // Un resultado que llega tarde se descarta.
+        let late = Outcome::Result("tarde".into());
+        let id = app.request - 1;
+        assert!(app.handle(Msg::Tool { id, outcome: late }).is_empty());
+        assert!(matches!(
+            press(&mut app, KeyCode::Enter)[..],
+            [Command::Send { .. }]
+        ));
+    }
+
+    #[test]
+    fn stopping_just_as_calls_arrive_leaves_nothing_pending() {
+        let mut app = ready();
+        press_with(&mut app, KeyCode::Char('g'), KeyModifiers::CONTROL);
+        let id = ask(&mut app);
+        let calls = vec![ToolCall::new("1", "list_files", "{}")];
+        stream(&mut app, id, StreamEvent::ToolCalls(calls));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.pending.is_empty() && app.can_resume());
+    }
+
+    #[test]
+    fn failure_after_a_tool_keeps_the_work_done() {
+        let mut app = ready();
+        agent_with_calls(&mut app, 1);
+        outcome(&mut app, Outcome::Result("bien".into()));
+        let id = app.request;
+        busy(&mut app, id);
+        assert_eq!(app.entries.len(), 3);
+        let commands = press_with(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL);
+        assert!(matches!(commands[..], [_, Command::Send { .. }]));
+        assert_eq!(app.state.model.as_deref(), Some("c/d:free"));
+    }
+
+    #[test]
+    fn agent_stops_after_too_many_steps() {
+        let mut app = ready();
+        agent_with_calls(&mut app, 1);
+        app.steps = MAX_STEPS;
+        assert!(outcome(&mut app, Outcome::Result("x".into())).is_empty());
+        assert!(!app.is_busy() && app.can_resume());
+    }
+
+    #[test]
+    fn tools_are_forbidden_outside_agent_mode() {
+        let mut app = ready();
+        agent_with_calls(&mut app, 1);
+        press(&mut app, KeyCode::Esc);
+        press_with(&mut app, KeyCode::Char('g'), KeyModifiers::CONTROL);
+        write(&mut app, "otra");
+        let commands = press(&mut app, KeyCode::Enter);
+        assert!(matches!(
+            commands[..],
+            [Command::Send {
+                tools: ToolUse::Forbidden,
+                ..
+            }]
+        ));
     }
 
     #[test]

@@ -156,14 +156,72 @@ pub struct KeyInfo {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
+    System,
     User,
     Assistant,
+    Tool,
+}
+
+/// Petición de la IA para usar una herramienta.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ToolCall {
+    pub id: String,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    pub function: Function,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Function {
+    pub name: String,
+    /// Objeto JSON en forma de texto; siempre válido.
+    pub arguments: String,
+}
+
+impl ToolCall {
+    pub fn new(id: &str, name: &str, arguments: &str) -> Self {
+        let is_object = serde_json::from_str::<Map<String, Value>>(arguments).is_ok();
+        Self {
+            id: id.into(),
+            kind: "function",
+            function: Function {
+                name: name.into(),
+                arguments: if is_object { arguments } else { "{}" }.into(),
+            },
+        }
+    }
+}
+
+/// Uso de herramientas en una petición.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolUse {
+    /// No se mencionan.
+    None,
+    /// La conversación ya las contiene, pero no se pueden usar más.
+    Forbidden,
+    Allowed,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Message {
     pub role: Role,
     pub content: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
+    /// Petición a la que responde un mensaje de tipo `Tool`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+}
+
+impl Message {
+    pub fn new(role: Role, content: String) -> Self {
+        Self {
+            role,
+            content,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -223,6 +281,7 @@ pub enum StreamEvent {
     Thinking,
     Text(String),
     Usage(Usage),
+    ToolCalls(Vec<ToolCall>),
     Done {
         truncated: bool,
     },
@@ -271,6 +330,22 @@ struct Delta {
     content: Option<String>,
     reasoning: Option<String>,
     reasoning_content: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<ToolCallDelta>>,
+}
+
+/// Trozo de una petición de herramienta: los argumentos llegan por partes.
+#[derive(Deserialize)]
+struct ToolCallDelta {
+    index: Option<usize>,
+    id: Option<String>,
+    function: Option<FunctionDelta>,
+}
+
+#[derive(Default, Deserialize)]
+struct FunctionDelta {
+    name: Option<String>,
+    arguments: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -297,6 +372,13 @@ impl ApiError {
     fn is_from_provider(&self) -> bool {
         self.metadata["provider_name"].is_string() || self.message == "Provider returned error"
     }
+}
+
+pub struct ChatRequest<'a> {
+    pub provider: Provider,
+    pub model: &'a str,
+    pub messages: &'a [Message],
+    pub tools: ToolUse,
 }
 
 pub struct Client {
@@ -445,15 +527,14 @@ impl Client {
     /// Termina siempre con `Done` o `Failed`, salvo que se cancele.
     pub fn chat(
         &self,
-        provider: Provider,
         key: &str,
-        model: &str,
-        messages: &[Message],
+        request: &ChatRequest,
         cancelled: &AtomicBool,
         mut emit: impl FnMut(StreamEvent),
     ) {
+        let provider = request.provider;
         let mut run = || -> Result<(), Failure> {
-            self.verify_free(provider, model)?;
+            self.verify_free(provider, request.model)?;
             if cancelled.load(Ordering::Relaxed) {
                 return Ok(());
             }
@@ -464,7 +545,7 @@ impl Client {
                 .timeout_recv_response(Some(FIRST_RESPONSE_TIMEOUT))
                 .build()
                 .header("Authorization", format!("Bearer {key}"))
-                .send_json(chat_body(provider, model, messages))
+                .send_json(chat_body(request))
                 .map_err(|error| Failure {
                     message: network_error(provider, &error),
                     try_another: true,
@@ -492,8 +573,19 @@ fn read_limits(response: &Response<Body>) -> Option<Limits> {
     })
 }
 
-fn chat_body(provider: Provider, model: &str, messages: &[Message]) -> Value {
+fn chat_body(request: &ChatRequest) -> Value {
+    let ChatRequest {
+        provider,
+        model,
+        messages,
+        tools,
+    } = *request;
     let mut body = json!({ "model": model, "messages": messages, "stream": true });
+    if tools != ToolUse::None {
+        body["tools"] = crate::tools::definitions();
+        let allowed = tools == ToolUse::Allowed;
+        body["tool_choice"] = if allowed { "auto" } else { "none" }.into();
+    }
     if provider == Provider::OpenRouter {
         // Precio máximo cero: si no hay proveedor gratuito, OpenRouter rechaza
         // la petición en lugar de usar uno de pago.
@@ -518,6 +610,7 @@ fn read_stream(
 ) -> Result<(), Failure> {
     let mut line = Vec::new();
     let mut finish_reason = None;
+    let mut calls: Vec<(String, FunctionDelta)> = Vec::new();
     loop {
         line.clear();
         let read = reader
@@ -533,9 +626,12 @@ fn read_stream(
             let Some(reason) = finish_reason else {
                 return Err(String::from("La respuesta se cortó antes de terminar.").into());
             };
-            emit(StreamEvent::Done {
-                truncated: reason == "length",
-            });
+            let truncated = reason == "length";
+            // Una petición cortada podría tener argumentos a medias.
+            if !calls.is_empty() && !truncated {
+                emit(StreamEvent::ToolCalls(finish_calls(calls)));
+            }
+            emit(StreamEvent::Done { truncated });
             return Ok(());
         }
         let Some(data) = data else { continue };
@@ -556,7 +652,12 @@ fn read_stream(
                 content,
                 reasoning,
                 reasoning_content,
+                tool_calls,
             } = choice.delta;
+            for (position, delta) in tool_calls.into_iter().flatten().enumerate() {
+                add_call(&mut calls, position, delta);
+                emit(StreamEvent::Thinking);
+            }
             match (content, reasoning.or(reasoning_content)) {
                 (Some(text), _) if !text.is_empty() => emit(StreamEvent::Text(text)),
                 (_, Some(text)) if !text.is_empty() => emit(StreamEvent::Thinking),
@@ -564,6 +665,47 @@ fn read_stream(
             }
         }
     }
+}
+
+fn add_call(calls: &mut Vec<(String, FunctionDelta)>, position: usize, delta: ToolCallDelta) {
+    // Ningún modelo pide tantas a la vez; evita reservar memoria sin límite.
+    let index = delta.index.unwrap_or(position).min(63);
+    if calls.len() <= index {
+        calls.resize_with(index + 1, Default::default);
+    }
+    let (id, function) = &mut calls[index];
+    if let Some(new) = delta.id.filter(|new| !new.is_empty()) {
+        *id = new;
+    }
+    let part = delta.function.unwrap_or_default();
+    if let Some(name) = part.name.filter(|name| !name.is_empty()) {
+        function.name = Some(name);
+    }
+    if let Some(arguments) = part.arguments {
+        function
+            .arguments
+            .get_or_insert_default()
+            .push_str(&arguments);
+    }
+}
+
+fn finish_calls(calls: Vec<(String, FunctionDelta)>) -> Vec<ToolCall> {
+    let calls = calls.into_iter().enumerate();
+    calls
+        .filter_map(|(index, (id, function))| {
+            let name = function.name?;
+            let id = if id.is_empty() {
+                format!("call_{index}")
+            } else {
+                id
+            };
+            Some(ToolCall::new(
+                &id,
+                &name,
+                &function.arguments.unwrap_or_default(),
+            ))
+        })
+        .collect()
 }
 
 fn network_error(provider: Provider, error: &ureq::Error) -> String {
@@ -677,15 +819,25 @@ mod tests {
 
     fn chat(client: &Client, provider: Provider, model: &str) -> Vec<StreamEvent> {
         let mut events = Vec::new();
-        let messages = [Message {
-            role: Role::User,
-            content: "hola".into(),
-        }];
+        let messages = [Message::new(Role::User, "hola".into())];
         let cancelled = AtomicBool::new(false);
-        client.chat(provider, "clave", model, &messages, &cancelled, |e| {
-            events.push(e)
-        });
+        let request = ChatRequest {
+            provider,
+            model,
+            messages: &messages,
+            tools: ToolUse::None,
+        };
+        client.chat("clave", &request, &cancelled, |e| events.push(e));
         events
+    }
+
+    fn body(provider: Provider, tools: ToolUse) -> Value {
+        chat_body(&ChatRequest {
+            provider,
+            model: "x",
+            messages: &[],
+            tools,
+        })
     }
 
     fn stream(input: &str) -> (Result<(), Failure>, Vec<StreamEvent>) {
@@ -743,7 +895,7 @@ mod tests {
         assert!(!requests[0].contains("clave"));
         assert!(requests[1].contains("Bearer clave"));
         assert_eq!(
-            chat_body(Provider::OpenRouter, "a/b:free", &[])["provider"]["max_price"],
+            body(Provider::OpenRouter, ToolUse::Allowed)["provider"]["max_price"],
             json!({"prompt": 0, "completion": 0, "request": 0, "image": 0})
         );
         assert!(requests[1].contains("max_price"));
@@ -826,6 +978,32 @@ mod tests {
         assert!(result.is_ok());
         assert_eq!(events[0], StreamEvent::Thinking);
         assert!(matches!(&events[2], StreamEvent::Usage(u) if u.total_tokens == 9));
+    }
+
+    #[test]
+    fn tool_calls_are_assembled_from_pieces() {
+        let (result, events) = stream(concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"x\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a\\\"}\"}},{\"index\":1,\"function\":{\"name\":\"list_files\",\"arguments\":\"roto\"}}]}}]}\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":null},\"finish_reason\":\"tool_calls\"}]}\n",
+            "data: [DONE]\n"
+        ));
+        assert!(result.is_ok());
+        let expected = vec![
+            ToolCall::new("x", "read_file", r#"{"path":"a"}"#),
+            ToolCall::new("call_1", "list_files", "{}"),
+        ];
+        assert!(events.contains(&StreamEvent::ToolCalls(expected)));
+    }
+
+    #[test]
+    fn tools_are_sent_only_when_needed() {
+        let body = |tools| body(Provider::Groq, tools);
+        assert!(body(ToolUse::None).get("tools").is_none());
+        assert_eq!(body(ToolUse::Forbidden)["tool_choice"], "none");
+        assert_eq!(body(ToolUse::Allowed)["tool_choice"], "auto");
+        let plain = serde_json::to_value(Message::new(Role::User, "a".into())).unwrap();
+        assert_eq!(plain, json!({"role": "user", "content": "a"}));
     }
 
     #[test]

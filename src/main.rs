@@ -1,8 +1,10 @@
 mod app;
 mod bridge;
 mod editor;
+mod files;
 mod provider;
 mod store;
+mod tools;
 mod ui;
 mod usage;
 
@@ -19,11 +21,12 @@ use std::{
 };
 
 use app::{App, Command, KeyStatus, Msg};
-use provider::{Client, KeyInfo, Provider, StreamEvent};
+use provider::{ChatRequest, Client, KeyInfo, Provider, StreamEvent};
 use ratatui::{
     DefaultTerminal,
     crossterm::event::{self, Event, KeyCode, KeyEventKind},
 };
+use tools::Outcome;
 
 /// Pausa entre redibujados mientras llega una respuesta (unos 20 por segundo).
 const STREAM_FRAME: Duration = Duration::from_millis(50);
@@ -166,6 +169,7 @@ impl Worker {
                 provider,
                 model,
                 messages,
+                tools,
             } => {
                 self.cancelled = Arc::default();
                 let cancelled = Arc::clone(&self.cancelled);
@@ -182,10 +186,31 @@ impl Worker {
                     };
                     match require_key(provider) {
                         Ok(key) => {
-                            client.chat(provider, &key, &model, &messages, &cancelled, emit);
+                            let request = ChatRequest {
+                                provider,
+                                model: &model,
+                                messages: &messages,
+                                tools,
+                            };
+                            client.chat(&key, &request, &cancelled, emit);
                         }
                         Err(error) => emit(StreamEvent::Failed(error.into())),
                     }
+                });
+            }
+            Command::PrepareTool { id, call } => {
+                let root = Arc::clone(&self.root);
+                self.spawn(move |_, sender| {
+                    let outcome = tools::prepare(&root, &call);
+                    send(sender, Msg::Tool { id, outcome });
+                });
+            }
+            Command::RunAction { id, action } => {
+                let root = Arc::clone(&self.root);
+                let cancelled = Arc::clone(&self.cancelled);
+                self.spawn(move |_, sender| {
+                    let outcome = Outcome::Result(tools::execute(&root, action, &cancelled));
+                    send(sender, Msg::Tool { id, outcome });
                 });
             }
             Command::SaveState(state) => {
@@ -217,7 +242,7 @@ impl Worker {
                 });
             }
             Command::BridgeApply(changes) => self.spawn(move |_, sender| {
-                let result = bridge::apply(&changes).map(|()| changes.len());
+                let result = files::apply(&changes).map(|()| changes.len());
                 send(sender, Msg::BridgeApplied(result));
             }),
             Command::SaveUsage => {
