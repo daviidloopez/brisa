@@ -52,7 +52,9 @@ const CHAT_INSTRUCTIONS: &str = "Responde directamente en el idioma del usuario,
     herramientas ni ejecutar comandos.";
 const AGENT_INSTRUCTIONS: &str = "Trabaja solo en la carpeta actual. Para cambiar archivos usa \
     apply_patch. El usuario aprueba cada cambio y cada comando; si rechaza algo, no lo repitas. \
-    No abras archivos con claves o contraseñas salvo que te lo pidan. Al terminar, resume \
+    No abras archivos con claves o contraseñas salvo que te lo pidan. Nunca \
+    sobrescribas ni borres un vídeo, audio o imagen original: guarda el resultado con un nombre \
+    nuevo y no uses -y en ffmpeg. Al terminar, resume \
     brevemente lo hecho en el idioma del usuario.";
 
 #[derive(Clone, Debug, PartialEq)]

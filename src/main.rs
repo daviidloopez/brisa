@@ -105,6 +105,10 @@ fn run(terminal: &mut DefaultTerminal, root: PathBuf) -> io::Result<()> {
     if let Some(command) = app.save_chat() {
         worker.run(command, &mut app);
     }
+    if app.is_busy() {
+        worker.run(Command::Cancel, &mut app);
+        tools::wait_for_commands(Duration::from_secs(5));
+    }
     Ok(())
 }
 

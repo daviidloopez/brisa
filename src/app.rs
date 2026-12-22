@@ -590,6 +590,8 @@ impl App {
             KeyCode::Enter => {
                 let is_allowed = std::mem::take(&mut self.permission_allow);
                 let id = self.request;
+                // El tiempo que se muestra pasa a ser el de esta acción.
+                self.sent_at = Some(Instant::now());
                 return match (self.permission.take(), is_allowed) {
                     (Some(Permission::Codex(_)), _) => vec![Command::AnswerCodex(is_allowed)],
                     (Some(Permission::Tool(action)), true) => {

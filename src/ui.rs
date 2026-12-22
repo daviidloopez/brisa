@@ -152,6 +152,13 @@ fn command_text(command: &str, reason: Option<String>) -> Text<'static> {
     if let Some(reason) = reason {
         text.extend(plain(&reason));
     }
+    if tools::may_overwrite_media(command) {
+        text.push_line(
+            "ATENCIÓN: lleva -y, así que puede sobrescribir un archivo."
+                .red()
+                .bold(),
+        );
+    }
     text.push_line(
         "Puede afectar a cosas fuera del proyecto. Si no lo entiendes, recházalo.".yellow(),
     );
@@ -378,6 +385,14 @@ fn draw_menu(frame: &mut Frame, app: &App, menu: &[&Info], area: Rect) {
     frame.render_stateful_widget(list, area, &mut state);
 }
 
+fn clock(seconds: u64) -> String {
+    match seconds {
+        0..60 => format!("{seconds} s"),
+        60..3600 => format!("{} min {:02} s", seconds / 60, seconds % 60),
+        _ => format!("{} h {:02} min", seconds / 3600, seconds / 60 % 60),
+    }
+}
+
 fn conversation(app: &App) -> Text<'_> {
     let mut text = Text::default();
     for entry in &app.entries {
@@ -411,7 +426,10 @@ fn conversation(app: &App) -> Text<'_> {
         Activity::UsingTools => "Trabajando…",
     };
     let seconds = app.sent_at.map_or(0, |sent| sent.elapsed().as_secs());
-    text.push_line(format!("{status} {seconds} s").dark_gray());
+    text.push_line(format!("{status} {}", clock(seconds)).dark_gray());
+    if app.activity == Activity::UsingTools && seconds >= 60 {
+        text.push_line("Puede tardar bastante si es un vídeo. Esc: detener.".dark_gray());
+    }
     text
 }
 
@@ -708,6 +726,14 @@ mod tests {
         assert!(!screen.contains("│ Chat │") && !screen.contains("F1"));
         app.tab = Tab::Chat;
         assert!(render(&mut app, 80, 20).contains("OpenRouter · Modelo B"));
+    }
+
+    #[test]
+    fn shows_long_times_in_minutes_and_hours() {
+        assert_eq!(
+            [59, 185, 3720].map(clock),
+            ["59 s", "3 min 05 s", "1 h 02 min"]
+        );
     }
 
     #[test]
