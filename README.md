@@ -31,8 +31,8 @@ Para compilarla tú, con [Rust](https://rustup.rs): `cargo run --release`.
 ## Primeros pasos
 
 1. Crea una clave, sin añadir saldo ni tarjeta, en una o varias: [OpenRouter](https://openrouter.ai/keys), [NVIDIA](https://build.nvidia.com) o [Groq](https://console.groq.com/keys).
-2. En la pestaña **Ajustes** (`F3`), elige la IA con `↑` `↓`, pega la clave y pulsa `Intro`. Se guarda en el Administrador de credenciales de Windows, nunca en archivos.
-3. Vuelve al chat (`F1`) y escribe.
+2. En la pestaña **Ajustes**, elige la IA con `↑` `↓`, pega la clave y pulsa `Intro`. Se guarda en el Administrador de credenciales de Windows, nunca en archivos.
+3. Vuelve al chat y escribe.
 
 Escribe `/` en el chat para ver los comandos. También funcionan en español.
 
@@ -46,11 +46,11 @@ Escribe `/` en el chat para ver los comandos. También funcionan en español.
 | `/unlock` | Desbloquear OpenRouter tras revisar un coste |
 | `/exit` | Guardar y salir |
 
-`Tab`, `F1` a `F4` o `Alt+1` a `Alt+4` cambian de pestaña, `Esc` detiene la respuesta y `↑` `↓` desplazan el chat.
+`Tab` cambia de pestaña, `Esc` detiene la respuesta y `↑` `↓` desplazan el chat.
 
 ## Charlas guardadas
 
-Cada conversación se guarda sola junto con la carpeta en la que trabajabas. En **Charlas** (`F4`), `Intro` abre la elegida y vuelve a su carpeta, y `Supr` dos veces la borra.
+Cada conversación se guarda sola junto con la carpeta en la que trabajabas. En **Charlas**, `Intro` abre la elegida y vuelve a su carpeta, y `Supr` dos veces la borra.
 
 Se guardan sin cifrar en `%APPDATA%\brisa\chats`, solo en tu equipo. Si el agente lee un archivo con posibles claves, como `.env`, ese contenido no se guarda; lo que escribas tú o responda la IA, sí.
 
@@ -69,7 +69,7 @@ Con `/agent`, la IA puede trabajar en la carpeta donde abriste Brisa, o en la qu
 Funciona también con el plan gratuito, que tiene menos cupo. No necesita clave:
 
 1. Instala [Codex](https://openai.com/codex) y ejecuta `codex login`.
-2. En Brisa, escribe `/model` y elige **Codex**.
+2. En Brisa, escribe `/model` y elige uno de los modelos de **Codex**.
 
 Brisa habla con el programa oficial y no lee tu sesión. Lo abre al preguntar y lo cierra al terminar; mientras tanto, Codex usa su propia memoria (unos 90 MB). Se bloquea si Codex está configurado con una clave de pago o si la cuenta tiene créditos que podrían gastarse.
 
