@@ -2,7 +2,7 @@
 
 App de terminal ligera, escrita en Rust, para usar varias IAs gratuitas desde un mismo sitio.
 
-> En desarrollo. De momento permite chatear con modelos gratuitos de OpenRouter, NVIDIA y Groq, y usar las webs de DeepSeek y Qwen con el modo puente.
+> En desarrollo. De momento permite chatear con modelos gratuitos de OpenRouter, NVIDIA y Groq, usar las webs de DeepSeek y Qwen con el modo puente, y trabajar en tus archivos con un agente.
 
 ## Objetivos
 
@@ -16,7 +16,7 @@ App de terminal ligera, escrita en Rust, para usar varias IAs gratuitas desde un
 - [x] 2. OpenRouter: chat en directo, bloqueo de pagos y claves guardadas en Windows
 - [x] 3. NVIDIA, Groq y pestaña de usos
 - [x] 4. Modo puente para DeepSeek y Qwen
-- [ ] 5. Agente de código, siempre con permiso
+- [x] 5. Agente de código, siempre con permiso
 - [ ] 6. Medición de consumo y publicación del `.exe`
 
 ## Probarla
@@ -39,9 +39,20 @@ cargo run --release
 | `Esc` | Detener la respuesta |
 | `Ctrl+O` | Elegir modelo |
 | `Ctrl+N` | Chat nuevo |
+| `Ctrl+G` | Activar o quitar el modo agente |
+| `Ctrl+Y` / `Ctrl+X` | Permitir / rechazar lo que pide el agente |
 | `Ctrl+R` | Reintentar con el modelo gratuito que propone Brisa |
 | `↑` `↓` `RePág` `AvPág` | Desplazar el chat |
 | `Ctrl+C` | Salir |
+
+## Modo agente
+
+Con `Ctrl+G`, la IA puede trabajar en la carpeta donde abriste Brisa, o en la que indiques: `cargo run --release -- C:\ruta\proyecto`.
+
+- **Sin preguntar:** listar, leer y buscar en los archivos del proyecto. Lo que lee se envía a la IA que hayas elegido.
+- **Con tu permiso, una a una:** cambiar archivos, ejecutar comandos de PowerShell y leer archivos que suelen tener secretos, como `.env`.
+- Los cambios de archivos no pueden salir del proyecto ni tocar `.git`. Un comando que permitas sí puede hacerlo: léelo antes.
+- Se detiene cada 20 pasos para no agotar el cupo gratuito.
 
 ## Modo puente
 
