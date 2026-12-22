@@ -158,3 +158,7 @@ Al terminar:
 ## Créditos
 
 Proyecto de [daviidloopez](https://github.com/daviidloopez), desarrollado con la ayuda de [Claude](https://claude.com/claude-code), la IA de Anthropic.
+
+## Licencia
+
+[MIT](LICENSE). Puedes usar, modificar y compartir Brisa si mantienes el aviso de la licencia. Se ofrece sin garantías.

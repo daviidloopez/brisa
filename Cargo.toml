@@ -4,6 +4,7 @@ version = "0.10.0"
 edition = "2024"
 description = "App de terminal ligera para usar varias IAs gratuitas"
 repository = "https://github.com/daviidloopez/brisa"
+license = "MIT"
 publish = false
 
 [dependencies]
