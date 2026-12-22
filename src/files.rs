@@ -16,12 +16,6 @@ pub struct Change {
     pub new: String,
 }
 
-impl Change {
-    pub fn is_same_file(&self, other: &Change) -> bool {
-        self.path == other.path
-    }
-}
-
 #[cfg(test)]
 impl Change {
     pub fn sample(name: &str, old: &str, new: &str) -> Self {
@@ -181,5 +175,16 @@ pub mod tests {
         }
         assert!(resolve(&project.0, "./src/nueva/a.rs").is_ok());
         assert!(resolve(&project.0, ".gitignore").is_ok());
+    }
+
+    #[test]
+    fn does_not_overwrite_a_file_edited_meanwhile() {
+        let project = Project::new("conflicto");
+        let file = project.0.join("a.txt");
+        fs::write(&file, "1\n").unwrap();
+        let change = propose(&project.0, "a.txt", "2\n".into()).unwrap().unwrap();
+        fs::write(&file, "editado\n").unwrap();
+        assert!(apply(&[change]).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "editado\n");
     }
 }

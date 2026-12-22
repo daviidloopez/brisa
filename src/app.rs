@@ -3,9 +3,7 @@ use std::{collections::VecDeque, time::Instant};
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::{
-    bridge::{Reply, Site},
     editor::Editor,
-    files::Change,
     provider::{
         Failure, KeyInfo, Limits, Message, Model, Provider, Role, StreamEvent, ToolCall, ToolUse,
     },
@@ -24,18 +22,16 @@ pub enum Tab {
     Chat,
     Usage,
     Settings,
-    Bridge,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 4] = [Tab::Chat, Tab::Usage, Tab::Settings, Tab::Bridge];
+    pub const ALL: [Tab; 3] = [Tab::Chat, Tab::Usage, Tab::Settings];
 
     pub fn title(self) -> &'static str {
         match self {
             Tab::Chat => "Chat",
             Tab::Usage => "Usos",
             Tab::Settings => "Ajustes",
-            Tab::Bridge => "Puente",
         }
     }
 
@@ -77,9 +73,6 @@ pub enum Msg {
         id: u64,
         outcome: Outcome,
     },
-    BridgeSent(Site, Result<(), String>),
-    BridgeReply(Result<Reply, String>),
-    BridgeApplied(Result<usize, String>),
 }
 
 /// Trabajo que la aplicación pide hacer fuera de la interfaz.
@@ -109,18 +102,6 @@ pub enum Command {
     Cancel,
     SaveState(State),
     SaveUsage,
-    BridgeSend(Site, String),
-    BridgeRead,
-    BridgeApply(Vec<Change>),
-}
-
-/// Pestaña del modo puente.
-#[derive(Default)]
-pub struct Bridge {
-    pub site: Site,
-    pub input: Editor,
-    pub reply: Option<Reply>,
-    pub scroll: usize,
 }
 
 pub struct Entry {
@@ -163,7 +144,6 @@ pub struct App {
     pub notice: Option<String>,
     /// Líneas desplazadas hacia arriba desde el final del chat.
     pub scroll: usize,
-    pub bridge: Bridge,
     /// Carpeta del proyecto, para mostrarla.
     pub project: String,
     pub history: History,
@@ -199,7 +179,6 @@ impl App {
             sent_at: None,
             notice: None,
             scroll: 0,
-            bridge: Bridge::default(),
             project: String::new(),
             history,
             groq_limits: None,
@@ -237,7 +216,6 @@ impl App {
             Msg::Pasted(c) => {
                 match self.tab {
                     Tab::Chat if self.picker.is_none() => self.input.insert(c),
-                    Tab::Bridge if self.bridge.reply.is_none() => self.bridge.input.insert(c),
                     _ => {}
                 }
                 vec![]
@@ -281,30 +259,6 @@ impl App {
             } => self.handle_stream(id, provider, event),
             Msg::Tool { id, outcome } if id == self.request => self.handle_tool(outcome),
             Msg::Tool { .. } => vec![],
-            Msg::BridgeSent(site, Ok(())) => {
-                self.notice = Some(format!(
-                    "Copiado. Pega en {} con Ctrl+V, copia su respuesta y vuelve para pulsar Ctrl+L.",
-                    site.name()
-                ));
-                vec![self.count(site.usage_name(), 1, 0)]
-            }
-            Msg::BridgeReply(Ok(reply)) => {
-                self.notice = None;
-                self.bridge.scroll = 0;
-                self.bridge.reply = Some(reply);
-                vec![]
-            }
-            Msg::BridgeApplied(Ok(files)) => {
-                self.bridge.input.take();
-                self.notice = Some(format!("Archivos guardados: {files}."));
-                vec![]
-            }
-            Msg::BridgeSent(_, Err(error))
-            | Msg::BridgeReply(Err(error))
-            | Msg::BridgeApplied(Err(error)) => {
-                self.notice = Some(error);
-                vec![]
-            }
         }
     }
 
@@ -322,13 +276,12 @@ impl App {
         match key.code {
             KeyCode::Tab => self.tab = self.tab.next(),
             KeyCode::BackTab => self.tab = self.tab.previous(),
-            KeyCode::F(number @ 1..=4) => self.tab = Tab::ALL[usize::from(number) - 1],
+            KeyCode::F(number @ 1..=3) => self.tab = Tab::ALL[usize::from(number) - 1],
             _ => {
                 return match self.tab {
                     Tab::Chat => self.handle_chat_key(key.code, control),
                     Tab::Usage => self.handle_usage_key(key.code),
                     Tab::Settings => self.handle_settings_key(key.code, control),
-                    Tab::Bridge => self.handle_bridge_key(key.code, control),
                 };
             }
         }
@@ -423,40 +376,6 @@ impl App {
                 return vec![self.save_state()];
             }
             _ => edit(&mut self.key_input, code, control),
-        }
-        vec![]
-    }
-
-    fn handle_bridge_key(&mut self, code: KeyCode, control: bool) -> Vec<Command> {
-        let bridge = &mut self.bridge;
-        if control && code == KeyCode::Char('l') {
-            return vec![Command::BridgeRead];
-        }
-        if bridge.reply.is_some() {
-            match code {
-                KeyCode::Up => bridge.scroll = bridge.scroll.saturating_sub(1),
-                KeyCode::Down => bridge.scroll += 1,
-                KeyCode::PageUp => bridge.scroll = bridge.scroll.saturating_sub(10),
-                KeyCode::PageDown => bridge.scroll += 10,
-                KeyCode::Esc => bridge.reply = None,
-                KeyCode::Enter => {
-                    if let Some(Reply::Changes(changes)) = bridge.reply.take() {
-                        return vec![Command::BridgeApply(changes)];
-                    }
-                }
-                _ => {}
-            }
-            return vec![];
-        }
-        match code {
-            KeyCode::Char('o') if control => bridge.site = bridge.site.other(),
-            KeyCode::Enter => {
-                let question = bridge.input.text().trim();
-                if !question.is_empty() {
-                    return vec![Command::BridgeSend(bridge.site, question.to_owned())];
-                }
-            }
-            _ => edit(&mut bridge.input, code, control),
         }
         vec![]
     }
@@ -1029,7 +948,7 @@ mod tests {
     fn tabs_wrap_and_function_keys_select() {
         let mut app = ready();
         press(&mut app, KeyCode::BackTab);
-        assert_eq!(app.tab, Tab::Bridge);
+        assert_eq!(app.tab, Tab::Settings);
         press(&mut app, KeyCode::Tab);
         assert_eq!(app.tab, Tab::Chat);
         press(&mut app, KeyCode::F(2));
@@ -1376,43 +1295,6 @@ mod tests {
                 ..
             }]
         ));
-    }
-
-    #[test]
-    fn bridge_sends_counts_and_keeps_the_question() {
-        let mut app = ready();
-        press(&mut app, KeyCode::F(4));
-        press_with(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
-        write(&mut app, "hola");
-        let sent = press(&mut app, KeyCode::Enter);
-        assert_eq!(sent, [Command::BridgeSend(Site::Qwen, "hola".into())]);
-        app.handle(Msg::BridgeSent(Site::Qwen, Ok(())));
-        let total = app.history.total("qwen-web", usage::today(), 1);
-        assert_eq!(total.requests, 1);
-        assert_eq!(app.bridge.input.text(), "hola");
-    }
-
-    #[test]
-    fn bridge_writes_only_after_accepting_changes() {
-        let mut app = ready();
-        press(&mut app, KeyCode::F(4));
-        let read = press_with(&mut app, KeyCode::Char('l'), KeyModifiers::CONTROL);
-        assert_eq!(read, [Command::BridgeRead]);
-        let changes = || Reply::Changes(vec![]);
-
-        assert!(app.handle(Msg::BridgeReply(Ok(changes()))).is_empty());
-        assert!(press(&mut app, KeyCode::Esc).is_empty());
-        assert!(app.bridge.reply.is_none());
-
-        app.handle(Msg::BridgeReply(Ok(changes())));
-        assert!(app.handle(Msg::Pasted('\n')).is_empty());
-        assert_eq!(
-            press(&mut app, KeyCode::Enter),
-            [Command::BridgeApply(vec![])]
-        );
-
-        app.handle(Msg::BridgeReply(Ok(Reply::Text("hola".into()))));
-        assert!(press(&mut app, KeyCode::Enter).is_empty());
     }
 
     #[test]

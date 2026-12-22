@@ -10,7 +10,6 @@ use similar::{ChangeTag, TextDiff};
 
 use crate::{
     app::{Activity, App, KeyStatus, Tab},
-    bridge::{Reply, Site},
     editor::Editor,
     files::Change,
     provider::{KeyInfo, Provider, Role},
@@ -41,7 +40,6 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Tab::Chat => draw_chat(frame, app, body),
         Tab::Usage => draw_usage(frame, app, body),
         Tab::Settings => draw_settings(frame, app, body),
-        Tab::Bridge => draw_bridge(frame, app, body),
     }
     if let Some(text) = &app.notice {
         let text = Paragraph::new(text.as_str()).wrap(Wrap { trim: true });
@@ -60,11 +58,6 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Tab::Settings => {
             "↑↓: elegir IA · Intro: guardar clave · Ctrl+D: borrar clave · Ctrl+C: salir"
         }
-        Tab::Bridge => match app.bridge.reply {
-            None => "Intro: copiar y abrir web · Ctrl+L: leer respuesta · Ctrl+O: cambiar web",
-            Some(Reply::Text(_)) => "↑↓: desplazar · Esc: cerrar",
-            Some(Reply::Changes(_)) => "Intro: guardar cambios · Esc: descartar · ↑↓: desplazar",
-        },
     };
     frame.render_widget(Paragraph::new(help).dark_gray(), footer);
 
@@ -182,36 +175,6 @@ fn draw_input(frame: &mut Frame, app: &App, editor: &Editor, area: Rect) -> Rect
     rest
 }
 
-fn draw_bridge(frame: &mut Frame, app: &mut App, area: Rect) {
-    let Some(reply) = &app.bridge.reply else {
-        let rest = draw_input(frame, app, &app.bridge.input, area);
-        let site = app.bridge.site.name();
-        let lines = vec![
-            Line::from(format!(
-                "Usa tu cuenta normal de {site}, sin clave ni coste."
-            )),
-            "".into(),
-            "1. Escribe la pregunta. Añade archivos con @ruta, por ejemplo @src/main.rs.".into(),
-            format!("2. Intro: Brisa lo copia todo y abre {site}. Pega con Ctrl+V y envía.").into(),
-            "3. Copia la respuesta, vuelve aquí y pulsa Ctrl+L para revisarla.".into(),
-            "".into(),
-            format!("Carpeta del proyecto: {}", app.project).into(),
-        ];
-        let block = Block::bordered().title(format!(" Puente · {site} "));
-        let content = Paragraph::new(lines).wrap(Wrap { trim: true });
-        frame.render_widget(content.block(block), rest);
-        return;
-    };
-    let (title, text) = match reply {
-        Reply::Text(text) => ("Respuesta (sin cambios en archivos)", plain(text)),
-        Reply::Changes(changes) => (
-            "Cambios propuestos: aún no se ha guardado nada",
-            diff(changes),
-        ),
-    };
-    app.bridge.scroll = draw_scrolled(frame, title, text, app.bridge.scroll, area);
-}
-
 fn plain(text: &str) -> Text<'static> {
     text.lines().map(|line| Line::from(visible(line))).collect()
 }
@@ -263,6 +226,9 @@ fn conversation(app: &App) -> Text<'_> {
         } else {
             "Escribe tu pregunta abajo y pulsa Intro."
         });
+        if app.agent {
+            text.push_line(format!("El agente trabajará en {}", app.project).dark_gray());
+        }
         return text;
     }
     for entry in &app.entries {
@@ -326,11 +292,6 @@ fn draw_usage(frame: &mut Frame, app: &App, area: Rect) {
         }
         lines.push("".into());
     }
-    let sent = Site::ALL.map(|site| {
-        let total = |days| app.history.total(site.usage_name(), today, days).requests;
-        format!("{}: {} hoy, {} en 7 días", site.name(), total(1), total(7))
-    });
-    lines.push(format!("Puente (envíos) · {}", sent.join(" · ")).into());
     lines.push("Lo contado por Brisa es una estimación. Los días cambian a las 00:00 UTC.".into());
     let content = Paragraph::new(lines).wrap(Wrap { trim: true });
     frame.render_widget(content.block(Block::bordered().title(" Usos ")), area);
@@ -494,7 +455,6 @@ mod tests {
             (Tab::Chat, "Escribe tu pregunta"),
             (Tab::Usage, "Contado por Brisa (7 días)"),
             (Tab::Settings, "Protección contra pagos: activa"),
-            (Tab::Bridge, "Carpeta del proyecto"),
         ] {
             app.tab = tab;
             assert!(render(&mut app, 100, 24).contains(text));
@@ -527,14 +487,18 @@ mod tests {
     #[test]
     fn shows_the_proposed_changes() {
         let mut app = app();
-        app.tab = Tab::Bridge;
-        app.bridge.reply = Some(Reply::Changes(vec![Change::sample(
+        app.permission = Some(Action::Write(Change::sample(
             "a.txt",
             "uno\ndos\n",
             "uno\ntres\n",
-        )]));
+        )));
         let screen = render(&mut app, 80, 20);
-        for text in ["Modifica a.txt", "- dos", "+ tres", "aún no se ha guardado"] {
+        for text in [
+            "Modifica a.txt",
+            "- dos",
+            "+ tres",
+            "¿Permitir este cambio?",
+        ] {
             assert!(screen.contains(text), "{text}");
         }
     }

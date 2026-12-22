@@ -1,5 +1,4 @@
 mod app;
-mod bridge;
 mod editor;
 mod files;
 mod provider;
@@ -218,33 +217,6 @@ impl Worker {
                     app.notice = Some(format!("No se han podido guardar los ajustes: {error}"));
                 }
             }
-            Command::BridgeSend(site, question) => {
-                let root = Arc::clone(&self.root);
-                self.spawn(move |_, sender| {
-                    let result = bridge::build_prompt(&root, &question)
-                        .and_then(|prompt| {
-                            let mut clipboard =
-                                arboard::Clipboard::new().map_err(clipboard_error)?;
-                            clipboard.set_text(prompt).map_err(clipboard_error)
-                        })
-                        .and_then(|()| open_browser(site.url()));
-                    send(sender, Msg::BridgeSent(site, result));
-                });
-            }
-            Command::BridgeRead => {
-                let root = Arc::clone(&self.root);
-                self.spawn(move |_, sender| {
-                    let reply = arboard::Clipboard::new()
-                        .and_then(|mut clipboard| clipboard.get_text())
-                        .map_err(clipboard_error)
-                        .and_then(|text| bridge::read_reply(&root, &text));
-                    send(sender, Msg::BridgeReply(reply));
-                });
-            }
-            Command::BridgeApply(changes) => self.spawn(move |_, sender| {
-                let result = files::apply(&changes).map(|()| changes.len());
-                send(sender, Msg::BridgeApplied(result));
-            }),
             Command::SaveUsage => {
                 if let Err(error) = store::save_usage(&app.history) {
                     app.notice = Some(format!("No se han podido guardar los usos: {error}"));
@@ -252,23 +224,6 @@ impl Worker {
             }
         }
     }
-}
-
-fn clipboard_error(error: arboard::Error) -> String {
-    match error {
-        arboard::Error::ContentNotAvailable => {
-            "El portapapeles no tiene texto. Copia antes la respuesta.".into()
-        }
-        error => format!("No se puede usar el portapapeles: {error}"),
-    }
-}
-
-fn open_browser(url: &str) -> Result<(), String> {
-    std::process::Command::new("explorer.exe")
-        .arg(url)
-        .spawn()
-        .map(drop)
-        .map_err(|error| format!("Copiado, pero no se ha podido abrir {url}: {error}"))
 }
 
 fn require_key(provider: Provider) -> Result<String, String> {

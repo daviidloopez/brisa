@@ -2,7 +2,7 @@
 
 App de terminal ligera, escrita en Rust, para usar varias IAs gratuitas desde un mismo sitio.
 
-> En desarrollo. De momento permite chatear con modelos gratuitos de OpenRouter, NVIDIA y Groq, usar las webs de DeepSeek y Qwen con el modo puente, y trabajar en tus archivos con un agente.
+> En desarrollo. De momento permite chatear con modelos gratuitos de OpenRouter, NVIDIA y Groq, y trabajar en tus archivos con un agente.
 
 ## Objetivos
 
@@ -15,9 +15,8 @@ App de terminal ligera, escrita en Rust, para usar varias IAs gratuitas desde un
 - [x] 1. Proyecto base y ventana con pestañas
 - [x] 2. OpenRouter: chat en directo, bloqueo de pagos y claves guardadas en Windows
 - [x] 3. NVIDIA, Groq y pestaña de usos
-- [x] 4. Modo puente para DeepSeek y Qwen
-- [x] 5. Agente de código, siempre con permiso
-- [ ] 6. Medición de consumo y publicación del `.exe`
+- [x] 4. Agente de código, siempre con permiso
+- [ ] 5. Medición de consumo y publicación del `.exe`
 
 ## Probarla
 
@@ -34,7 +33,7 @@ cargo run --release
 | Tecla | Acción |
 | --- | --- |
 | `Tab` / `Mayús+Tab` | Pestaña siguiente / anterior |
-| `F1` `F2` `F3` `F4` | Chat, Usos, Ajustes, Puente |
+| `F1` `F2` `F3` | Chat, Usos, Ajustes |
 | `Intro` | Enviar el mensaje |
 | `Esc` | Detener la respuesta |
 | `Ctrl+O` | Elegir modelo |
@@ -53,17 +52,6 @@ Con `Ctrl+G`, la IA puede trabajar en la carpeta donde abriste Brisa, o en la qu
 - **Con tu permiso, una a una:** cambiar archivos, ejecutar comandos de PowerShell y leer archivos que suelen tener secretos, como `.env`.
 - Los cambios de archivos no pueden salir del proyecto ni tocar `.git`. Un comando que permitas sí puede hacerlo: léelo antes.
 - Se detiene cada 20 pasos para no agotar el cupo gratuito.
-
-## Modo puente
-
-Sirve para usar tu cuenta normal de DeepSeek o Qwen, que no se puede conectar a otras apps. Brisa no automatiza sus webs: tú pegas y copias.
-
-1. Abre Brisa en la carpeta de tu proyecto, o indícala: `cargo run --release -- C:\ruta\proyecto`.
-2. En **Puente** (`F4`), escribe la pregunta y menciona archivos con `@ruta`. `Ctrl+O` cambia de web.
-3. Pulsa `Intro`: Brisa copia la pregunta con los archivos y abre la web. Pega y envía.
-4. Copia la respuesta, vuelve y pulsa `Ctrl+L`. Verás los cambios, y solo se guardan si pulsas `Intro`.
-
-Brisa solo lee y escribe dentro de la carpeta del proyecto, y nunca en `.git`.
 
 ## Protección contra pagos
 

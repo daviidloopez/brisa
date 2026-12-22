@@ -1,13 +1,12 @@
 [package]
 name = "brisa"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 description = "App de terminal ligera para usar varias IAs gratuitas"
 repository = "https://github.com/daviidloopez/brisa"
 publish = false
 
 [dependencies]
-arboard = { version = "3", default-features = false }
 keyring = { version = "3", default-features = false, features = ["windows-native"] }
 ratatui = { version = "0.30.2", features = ["unstable-rendered-line-info"] }
 serde = { version = "1", features = ["derive"] }
