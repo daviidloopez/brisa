@@ -21,7 +21,8 @@ App de terminal ligera, escrita en Rust, para usar varias IAs gratuitas desde un
 ## Instalarla
 
 1. Descarga `brisa.exe` de la [última versión](https://github.com/daviidloopez/brisa/releases/latest) (Windows de 64 bits).
-2. Abre una terminal en la carpeta de tu proyecto y ejecútalo: `C:\ruta\brisa.exe`. También puedes indicar la carpeta: `brisa.exe C:\ruta\proyecto`.
+2. Guárdalo en una carpeta que esté en el `PATH`, para poder llamarlo desde cualquier sitio.
+3. Abre una terminal en la carpeta de tu proyecto y escribe `brisa`. También puedes indicarla: `brisa C:\ruta\proyecto`.
 
 El programa no está firmado, así que Windows o el antivirus pueden avisar la primera vez. Se compila en GitHub a partir de este código, y cada versión incluye su huella SHA-256.
 
@@ -33,29 +34,29 @@ Para compilarla tú, con [Rust](https://rustup.rs): `cargo run --release`.
 2. En la pestaña **Ajustes** (`F3`), elige la IA con `↑` `↓`, pega la clave y pulsa `Intro`. Se guarda en el Administrador de credenciales de Windows, nunca en archivos.
 3. Vuelve al chat (`F1`) y escribe.
 
-| Tecla | Acción |
+Escribe `/` en el chat para ver los comandos. También funcionan en español.
+
+| Comando | Acción |
 | --- | --- |
-| `Tab` / `Mayús+Tab` | Pestaña siguiente / anterior |
-| `F1` a `F4` o `Alt+1` a `Alt+4` | Chat, Usos, Ajustes, Charlas |
-| `Intro` | Enviar el mensaje |
-| `Esc` | Detener la respuesta |
-| `Ctrl+O` | Elegir modelo |
-| `Ctrl+N` | Chat nuevo |
-| `Ctrl+G` | Activar o quitar el modo agente |
-| `Ctrl+Y` / `Ctrl+X` | Permitir / rechazar lo que pide el agente |
-| `Ctrl+R` | Reintentar con el modelo gratuito que propone Brisa |
-| `↑` `↓` `RePág` `AvPág` | Desplazar el chat |
-| `Ctrl+C` | Salir |
+| `/model` | Elegir la IA y el modelo |
+| `/agent` | Activar o quitar el modo agente |
+| `/new` | Charla nueva |
+| `/retry` | Repetir la pregunta con otro modelo gratuito |
+| `/chats` `/usage` `/settings` | Charlas, usos y ajustes |
+| `/unlock` | Desbloquear OpenRouter tras revisar un coste |
+| `/exit` | Guardar y salir |
+
+`Tab`, `F1` a `F4` o `Alt+1` a `Alt+4` cambian de pestaña, `Esc` detiene la respuesta y `↑` `↓` desplazan el chat.
 
 ## Charlas guardadas
 
-Cada conversación se guarda sola junto con la carpeta en la que trabajabas. En **Charlas** (`F4`), `Intro` abre la elegida y vuelve a su carpeta, y `Ctrl+D` dos veces la borra.
+Cada conversación se guarda sola junto con la carpeta en la que trabajabas. En **Charlas** (`F4`), `Intro` abre la elegida y vuelve a su carpeta, y `Supr` dos veces la borra.
 
 Se guardan sin cifrar en `%APPDATA%\brisa\chats`, solo en tu equipo. Si el agente lee un archivo con posibles claves, como `.env`, ese contenido no se guarda; lo que escribas tú o responda la IA, sí.
 
 ## Modo agente
 
-Con `Ctrl+G`, la IA puede trabajar en la carpeta donde abriste Brisa, o en la que indiques al abrirla.
+Con `/agent`, la IA puede trabajar en la carpeta donde abriste Brisa, o en la que indiques al abrirla.
 
 - Con Codex los permisos son los mismos, pero usa sus propias herramientas y pide permiso también para buscar.
 - **Sin preguntar:** listar, leer y buscar en los archivos del proyecto. Lo que lee se envía a la IA que hayas elegido.
@@ -68,7 +69,7 @@ Con `Ctrl+G`, la IA puede trabajar en la carpeta donde abriste Brisa, o en la qu
 Funciona también con el plan gratuito, que tiene menos cupo. No necesita clave:
 
 1. Instala [Codex](https://openai.com/codex) y ejecuta `codex login`.
-2. En Brisa, pulsa `Ctrl+O` y elige **Codex**.
+2. En Brisa, escribe `/model` y elige **Codex**.
 
 Brisa habla con el programa oficial y no lee tu sesión. Lo abre al preguntar y lo cierra al terminar; mientras tanto, Codex usa su propia memoria (unos 90 MB). Se bloquea si Codex está configurado con una clave de pago o si la cuenta tiene créditos que podrían gastarse.
 
