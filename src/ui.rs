@@ -3,7 +3,7 @@ use ratatui::{
     layout::{Constraint, Flex, Layout, Rect},
     style::{Color, Style, Stylize},
     text::{Line, Text},
-    widgets::{Block, Clear, List, ListState, Paragraph, Tabs, Wrap},
+    widgets::{Block, BorderType, Clear, List, ListState, Paragraph, Tabs, Wrap},
 };
 
 use similar::{ChangeTag, TextDiff};
@@ -11,8 +11,10 @@ use similar::{ChangeTag, TextDiff};
 use crate::{
     app::{Activity, App, KeyStatus, Permission, Tab},
     codex::{Approval, FileDiff},
+    commands::Info,
     editor::Editor,
     files::Change,
+    logo,
     provider::{KeyInfo, Provider, Role},
     tools::{self, Action},
     usage,
@@ -20,6 +22,12 @@ use crate::{
 
 const ACCENT: Color = Color::Cyan;
 const MAX_INPUT_LINES: usize = 6;
+
+fn panel() -> Block<'static> {
+    Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(Color::DarkGray))
+}
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let [header, body, notice, footer] = Layout::vertical([
@@ -34,7 +42,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let tabs = Tabs::new(titles)
         .select(app.tab.index())
         .highlight_style(Style::new().fg(ACCENT).bold())
-        .block(Block::bordered().title(" Brisa ".bold()));
+        .block(panel().title(" ≋ Brisa ".fg(ACCENT).bold()));
     frame.render_widget(tabs, header);
 
     match app.tab {
@@ -50,17 +58,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let help = match app.tab {
         _ if app.picker.is_some() => "↑↓: elegir · Intro: usar · Esc: cerrar",
         Tab::Chat if app.permission.is_some() => {
-            "Ctrl+Y: permitir · Ctrl+X: rechazar · Esc: detener · ↑↓: ver todo"
+            "← →: elegir · Intro: confirmar · ↑↓: ver todo · Esc: detener"
         }
-        Tab::Chat if app.is_busy() => "Esc: detener · ↑↓: desplazar · Ctrl+C: salir",
-        Tab::Chat => {
-            "Intro: enviar · Tab o Alt+1/2/3/4: pestañas · Ctrl+G: agente · Ctrl+O: modelo · Ctrl+N: nuevo · Ctrl+C: salir"
-        }
-        Tab::Usage => "r: actualizar · Tab: cambiar pestaña · Ctrl+C: salir",
-        Tab::Settings => {
-            "↑↓: elegir IA · Intro: guardar clave · Ctrl+D: borrar clave · Ctrl+C: salir"
-        }
-        Tab::Chats => "↑↓: elegir · Intro: abrir · Ctrl+D: borrar · Tab: cambiar pestaña",
+        Tab::Chat if app.is_busy() => "Esc: detener · ↑↓: desplazar",
+        Tab::Chat => "/: comandos · Intro: enviar · Tab: cambiar pestaña · /exit: salir",
+        Tab::Usage => "r: actualizar · Tab: cambiar pestaña",
+        Tab::Settings => "↑↓: elegir IA · Intro: guardar clave · Supr: borrar clave",
+        Tab::Chats => "↑↓: elegir · Intro: abrir · Supr: borrar · Tab: cambiar pestaña",
     };
     frame.render_widget(Paragraph::new(help).dark_gray(), footer);
 
@@ -79,24 +83,37 @@ fn draw_chat(frame: &mut Frame, app: &mut App, area: Rect) {
     let mode = if app.agent { "AGENTE · " } else { "" };
     let title = format!(" {mode}{} · {model} ", app.state.provider.name());
     let folder = format!(" Carpeta: {} ", visible(&app.project));
-    let block = Block::bordered()
-        .title(title)
-        .title_bottom(folder.dark_gray());
-    let inner = block.inner(history);
-    let content = Paragraph::new(conversation(app)).wrap(Wrap { trim: false });
-    let overflow = content
-        .line_count(inner.width)
-        .saturating_sub(usize::from(inner.height));
-    let scroll = app.scroll.min(overflow);
-    let offset = u16::try_from(overflow - scroll).unwrap_or(u16::MAX);
-    frame.render_widget(content.scroll((offset, 0)).block(block), history);
-    app.scroll = scroll;
+    let block = panel().title(title).title_bottom(folder.dark_gray());
+    if app.entries.is_empty() {
+        draw_welcome(frame, app, block, history);
+    } else {
+        draw_history(frame, app, block, history);
+    }
+    let menu = app.menu();
+    if !menu.is_empty() {
+        draw_menu(frame, app, &menu, history);
+    }
 }
 
 fn draw_permission(frame: &mut Frame, app: &mut App, area: Rect) {
     let Some(permission) = &app.permission else {
         return;
     };
+    let [area, buttons] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
+    let button = |label: &'static str, color: Color, is_selected: bool| {
+        if is_selected {
+            label.bold().fg(Color::Black).bg(color)
+        } else {
+            label.dark_gray()
+        }
+    };
+    let choices = Line::from(vec![
+        " ".into(),
+        button("  Rechazar  ", Color::Red, !app.permission_allow),
+        "  ".into(),
+        button("  Permitir  ", Color::Green, app.permission_allow),
+    ]);
+    frame.render_widget(choices, buttons);
     let (title, text) = match permission {
         Permission::Codex(Approval::Patch(changes)) => {
             ("¿Permitir estos cambios de Codex?", codex_diff(changes))
@@ -166,7 +183,7 @@ fn codex_diff(changes: &[FileDiff]) -> Text<'static> {
 /// Dibuja un texto desde arriba, avisa si queda más y devuelve la posición
 /// corregida.
 fn draw_scrolled(frame: &mut Frame, title: &str, text: Text, scroll: usize, area: Rect) -> usize {
-    let block = Block::bordered().border_style(Style::new().fg(ACCENT));
+    let block = panel().border_style(Style::new().fg(ACCENT));
     let inner = block.inner(area);
     let content = Paragraph::new(text).wrap(Wrap { trim: false });
     let overflow = content
@@ -210,7 +227,7 @@ fn draw_input(frame: &mut Frame, app: &App, editor: &Editor, area: Rect) -> Rect
     // Con textos largos se muestra la parte donde está el cursor.
     let first = (row + 1).saturating_sub(visible);
     let text: Vec<Line> = lines.into_iter().skip(first).map(Line::from).collect();
-    let block = Block::bordered()
+    let block = panel()
         .title(" Mensaje ")
         .border_style(Style::new().fg(ACCENT));
     let inner = block.inner(input);
@@ -261,20 +278,73 @@ fn set_cursor(frame: &mut Frame, app: &App, inner: Rect, row: usize, column: usi
     }
 }
 
+fn draw_history(frame: &mut Frame, app: &mut App, block: Block, history: Rect) {
+    let inner = block.inner(history);
+    let content = Paragraph::new(conversation(app)).wrap(Wrap { trim: false });
+    let overflow = content
+        .line_count(inner.width)
+        .saturating_sub(usize::from(inner.height));
+    let scroll = app.scroll.min(overflow);
+    let offset = u16::try_from(overflow - scroll).unwrap_or(u16::MAX);
+    frame.render_widget(content.scroll((offset, 0)).block(block), history);
+    app.scroll = scroll;
+}
+
+/// Pantalla de inicio, centrada en el espacio del chat.
+fn draw_welcome(frame: &mut Frame, app: &App, block: Block, area: Rect) {
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let has_keys = app
+        .keys
+        .iter()
+        .any(|key| !matches!(key, KeyStatus::Missing));
+    let mut lines = logo::lines(usize::from(inner.width));
+    lines.push("".into());
+    lines.push("Varias IAs gratis, en una sola terminal".into());
+    lines.push(format!("v{}", env!("CARGO_PKG_VERSION")).dark_gray().into());
+    lines.push("".into());
+    lines.push(if has_keys {
+        "Escribe tu pregunta, o / para ver los comandos".into()
+    } else {
+        "Para empezar, escribe /settings y añade la clave de una IA"
+            .yellow()
+            .into()
+    });
+    if app.agent {
+        lines.push(
+            "Agente activado: puede trabajar en esta carpeta"
+                .fg(ACCENT)
+                .into(),
+        );
+    }
+    let height = (lines.len() as u16).min(inner.height);
+    let [center] = Layout::vertical([Constraint::Length(height)])
+        .flex(Flex::Center)
+        .areas(inner);
+    frame.render_widget(Paragraph::new(lines).centered(), center);
+}
+
+/// Menú de comandos, justo encima de la caja de texto.
+fn draw_menu(frame: &mut Frame, app: &App, menu: &[&Info], area: Rect) {
+    let height = (menu.len() as u16 + 2).min(area.height);
+    let [_, area] = Layout::vertical([Constraint::Min(0), Constraint::Length(height)]).areas(area);
+    let items = menu.iter().map(|info| {
+        Line::from(vec![
+            format!("{:<11}", info.name).fg(ACCENT).bold(),
+            info.description.into(),
+        ])
+    });
+    let list = List::new(items)
+        .highlight_symbol("› ")
+        .highlight_style(Style::new().bg(Color::DarkGray))
+        .block(panel().title(" Comandos "));
+    let mut state = ListState::default().with_selected(Some(app.menu_index));
+    frame.render_widget(Clear, area);
+    frame.render_stateful_widget(list, area, &mut state);
+}
+
 fn conversation(app: &App) -> Text<'_> {
     let mut text = Text::default();
-    if app.entries.is_empty() {
-        let no_keys = app.keys.iter().all(|k| matches!(k, KeyStatus::Missing));
-        text.push_line(if no_keys {
-            "Para empezar, añade la clave de alguna IA en Ajustes (F3)."
-        } else {
-            "Escribe tu pregunta abajo y pulsa Intro."
-        });
-        if app.agent {
-            text.push_line(format!("El agente trabajará en {}", app.project).dark_gray());
-        }
-        return text;
-    }
     for entry in &app.entries {
         match entry.message.role {
             Role::User => text.push_line("Tú".green().bold()),
@@ -334,7 +404,7 @@ fn draw_usage(frame: &mut Frame, app: &App, area: Rect) {
     }
     lines.push("Lo contado por Brisa es una estimación. Los días cambian a las 00:00 UTC.".into());
     let content = Paragraph::new(lines).wrap(Wrap { trim: true });
-    frame.render_widget(content.block(Block::bordered().title(" Usos ")), area);
+    frame.render_widget(content.block(panel().title(" Usos ")), area);
 }
 
 fn codex_usage(info: &KeyInfo) -> Vec<Line<'static>> {
@@ -396,7 +466,7 @@ fn key_summary(provider: Provider, status: &KeyStatus) -> String {
 }
 
 fn draw_chats(frame: &mut Frame, app: &App, area: Rect) {
-    let block = Block::bordered().title(" Charlas guardadas ");
+    let block = panel().title(" Charlas guardadas ");
     if app.chats.is_empty() {
         let text = "Aún no hay charlas. Se guardan solas al recibir la primera respuesta.";
         let content = Paragraph::new(text).wrap(Wrap { trim: true });
@@ -431,11 +501,11 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
     let list = List::new(items)
         .highlight_symbol("> ")
         .highlight_style(Style::new().fg(ACCENT).bold())
-        .block(Block::bordered().title(" IAs "));
+        .block(panel().title(" IAs "));
     let mut state = ListState::default().with_selected(Some(provider.index()));
     frame.render_stateful_widget(list, providers, &mut state);
 
-    let block = Block::bordered()
+    let block = panel()
         .title(if provider == Provider::Codex {
             " Codex no necesita clave: pulsa Intro para comprobarlo ".into()
         } else {
@@ -459,7 +529,7 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
                 format!("OPENROUTER BLOQUEADO: {reason}.").red().bold(),
             ));
             lines.push("Revisa tu cuenta en openrouter.ai/activity.".into());
-            lines.push("Si todo está bien, pulsa Ctrl+U para desbloquear.".into());
+            lines.push("Si todo está bien, escribe /unlock en el chat.".into());
         }
         None => lines.push("Protección contra pagos: activa.".green().into()),
     }
@@ -467,7 +537,7 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
     let models = app.available_models().count();
     lines.push(format!("Modelos gratuitos disponibles: {models}").into());
     let content = Paragraph::new(lines).wrap(Wrap { trim: true });
-    frame.render_widget(content.block(Block::bordered().title(" Estado ")), info);
+    frame.render_widget(content.block(panel().title(" Estado ")), info);
 }
 
 fn draw_picker(frame: &mut Frame, app: &App) {
@@ -489,7 +559,7 @@ fn draw_picker(frame: &mut Frame, app: &App) {
     let list = List::new(items)
         .highlight_symbol("> ")
         .highlight_style(Style::new().fg(ACCENT).bold())
-        .block(Block::bordered().title(" Modelos gratuitos "));
+        .block(panel().title(" Modelos gratuitos "));
     let mut state = ListState::default().with_selected(app.picker);
     frame.render_widget(Clear, area);
     frame.render_stateful_widget(list, area, &mut state);
@@ -578,6 +648,18 @@ mod tests {
             r"Carpeta: C:\web",
             "4 mensajes",
         ] {
+            assert!(screen.contains(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn welcome_shows_the_logo_and_slash_shows_the_commands() {
+        let mut app = app();
+        let screen = render(&mut app, 80, 30);
+        assert!(screen.contains("█████▄") && screen.contains("╭──╮"));
+        app.input.set("/".into());
+        let screen = render(&mut app, 80, 30);
+        for text in ["/model", "Elegir la IA", "/agent", "/exit"] {
             assert!(screen.contains(text), "{text}");
         }
     }

@@ -1,6 +1,6 @@
 [package]
 name = "brisa"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 description = "App de terminal ligera para usar varias IAs gratuitas"
 repository = "https://github.com/daviidloopez/brisa"

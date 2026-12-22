@@ -1,8 +1,10 @@
 mod app;
 mod chats;
 mod codex;
+mod commands;
 mod editor;
 mod files;
+mod logo;
 mod provider;
 mod store;
 mod tools;

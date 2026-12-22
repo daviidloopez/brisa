@@ -5,6 +5,7 @@ use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModif
 use crate::{
     chats::{self, Chat, Entry, Summary},
     codex,
+    commands::{self, Info},
     editor::Editor,
     provider::{
         Failure, KeyInfo, Limits, Message, Model, Provider, Role, StreamEvent, ToolCall, ToolUse,
@@ -165,12 +166,18 @@ pub struct App {
     pub selected_chat: usize,
     /// Conversación que se borrará si se confirma.
     delete_armed: Option<String>,
+    /// Clave que se borrará si se confirma.
+    key_delete_armed: bool,
     pub activity: Activity,
     /// En modo agente, la IA puede usar herramientas.
     pub agent: bool,
     /// Acción que espera el permiso del usuario.
     pub permission: Option<Permission>,
     pub permission_scroll: usize,
+    /// Botón marcado: `true` es permitir. Empieza siempre en rechazar.
+    pub permission_allow: bool,
+    /// Comando marcado en el menú que aparece al escribir `/`.
+    pub menu_index: usize,
     /// Herramientas pedidas en la última respuesta y aún sin resultado.
     pending: VecDeque<ToolCall>,
     steps: usize,
@@ -208,10 +215,13 @@ impl App {
             chats: Vec::new(),
             selected_chat: 0,
             delete_armed: None,
+            key_delete_armed: false,
             activity: Activity::Idle,
             agent: false,
             permission: None,
             permission_scroll: 0,
+            permission_allow: false,
+            menu_index: 0,
             pending: VecDeque::new(),
             steps: 0,
             sent_at: None,
@@ -369,6 +379,14 @@ impl App {
             }
             code => code,
         };
+        // Con el menú de comandos abierto, Tab completa el nombre.
+        if code == KeyCode::Tab
+            && let Some(info) = self.menu().get(self.menu_index)
+        {
+            self.input.set(info.name.into());
+            self.menu_index = 0;
+            return vec![];
+        }
         match code {
             KeyCode::Tab => self.tab = self.tab.next(),
             KeyCode::BackTab => self.tab = self.tab.previous(),
@@ -378,7 +396,7 @@ impl App {
                     Tab::Chat => self.handle_chat_key(code, control),
                     Tab::Usage => self.handle_usage_key(code),
                     Tab::Settings => self.handle_settings_key(code, control),
-                    Tab::Chats => self.handle_chats_key(code, control),
+                    Tab::Chats => self.handle_chats_key(code),
                 };
             }
         }
@@ -390,13 +408,13 @@ impl App {
         vec![]
     }
 
-    fn handle_chats_key(&mut self, code: KeyCode, control: bool) -> Vec<Command> {
+    fn handle_chats_key(&mut self, code: KeyCode) -> Vec<Command> {
         let armed = self.delete_armed.take();
         let last = self.chats.len().saturating_sub(1);
         match code {
             KeyCode::Up => self.selected_chat = self.selected_chat.saturating_sub(1),
             KeyCode::Down => self.selected_chat = (self.selected_chat + 1).min(last),
-            KeyCode::Enter | KeyCode::Char('d') => {
+            KeyCode::Enter | KeyCode::Delete => {
                 let Some(chat) = self.chats.get(self.selected_chat) else {
                     return vec![];
                 };
@@ -404,14 +422,11 @@ impl App {
                 if code == KeyCode::Enter {
                     return self.request_chat(id);
                 }
-                if !control {
-                    return vec![];
-                }
                 if armed.as_ref() == Some(&id) {
                     return self.delete_chat(id);
                 }
                 self.notice = Some(format!(
-                    "Pulsa Ctrl+D otra vez para borrar «{}». No se puede deshacer.",
+                    "Pulsa Supr otra vez para borrar «{}». No se puede deshacer.",
                     chat.title
                 ));
                 self.delete_armed = Some(id);
@@ -420,6 +435,71 @@ impl App {
             _ => {}
         }
         self.notice = None;
+        vec![]
+    }
+
+    /// Comandos que encajan con lo escrito en el chat.
+    pub fn menu(&self) -> Vec<&'static Info> {
+        if self.tab == Tab::Chat && self.picker.is_none() && self.permission.is_none() {
+            commands::matching(self.input.text())
+        } else {
+            vec![]
+        }
+    }
+
+    fn handle_menu_key(&mut self, code: KeyCode, menu: &[&Info]) -> Option<Vec<Command>> {
+        match code {
+            KeyCode::Up => self.menu_index = self.menu_index.saturating_sub(1),
+            KeyCode::Down => self.menu_index = (self.menu_index + 1).min(menu.len() - 1),
+            KeyCode::Esc => {
+                self.input.take();
+                self.menu_index = 0;
+            }
+            KeyCode::Enter => {
+                let info = menu.get(self.menu_index)?;
+                self.input.take();
+                self.menu_index = 0;
+                self.notice = None;
+                return Some(self.run_command(info.action));
+            }
+            _ => return None,
+        }
+        Some(vec![])
+    }
+
+    fn run_command(&mut self, action: commands::Action) -> Vec<Command> {
+        use commands::Action;
+        let needs_idle = matches!(action, Action::Model | Action::Agent | Action::Retry);
+        if needs_idle && self.is_busy() {
+            self.notice = Some("Espera a que termine la respuesta, o detenla con Esc.".into());
+            return vec![];
+        }
+        match action {
+            Action::Model => return self.open_picker(),
+            Action::Agent => {
+                self.agent = !self.agent;
+                self.notice = Some(if self.agent {
+                    format!("Agente activado en {}. Te pedirá permiso.", self.project)
+                } else {
+                    "Agente desactivado.".into()
+                });
+            }
+            Action::New => return self.new_conversation(),
+            Action::Retry => return self.retry(),
+            Action::Chats => {
+                self.tab = Tab::Chats;
+                return vec![Command::ListChats];
+            }
+            Action::Usage => self.tab = Tab::Usage,
+            Action::Settings => self.tab = Tab::Settings,
+            Action::Unlock if self.state.lock.is_some() => {
+                self.state.lock = None;
+                self.notice = Some("OpenRouter desbloqueado.".into());
+                return vec![self.save_state()];
+            }
+            Action::Unlock => self.notice = Some("OpenRouter no está bloqueado.".into()),
+            Action::Exit => self.should_quit = true,
+        }
         vec![]
     }
 
@@ -474,48 +554,51 @@ impl App {
 
     fn handle_chat_key(&mut self, code: KeyCode, control: bool) -> Vec<Command> {
         if self.permission.is_some() {
-            return self.handle_permission_key(code, control);
+            return self.handle_permission_key(code);
+        }
+        let menu = self.menu();
+        if !menu.is_empty()
+            && let Some(commands) = self.handle_menu_key(code, &menu)
+        {
+            return commands;
         }
         match code {
-            KeyCode::Char('g') if control && !self.is_busy() => {
-                self.agent = !self.agent;
-                self.notice = None;
-            }
-            KeyCode::Char('o') if control => return self.open_picker(),
-            KeyCode::Char('n') if control => return self.new_conversation(),
-            KeyCode::Char('r') if control => return self.use_suggestion(),
             KeyCode::Esc if self.is_busy() => return self.cancel(),
+            KeyCode::Enter if commands::is_command(self.input.text()) => {
+                self.notice = Some("Ese comando no existe. Escribe / para verlos todos.".into());
+            }
             KeyCode::Enter if self.can_resume() => return self.resume(),
             KeyCode::Enter => return self.send(),
             KeyCode::Up => self.scroll += 1,
             KeyCode::Down => self.scroll = self.scroll.saturating_sub(1),
             KeyCode::PageUp => self.scroll += 10,
             KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(10),
-            _ => edit(&mut self.input, code, control),
+            _ => {
+                edit(&mut self.input, code, control);
+                self.menu_index = 0;
+            }
         }
         vec![]
     }
 
-    /// Usa combinaciones con Ctrl para que no se pueda aceptar sin querer
-    /// mientras se escribe.
-    fn handle_permission_key(&mut self, code: KeyCode, control: bool) -> Vec<Command> {
+    /// Para permitir hay que cambiar de botón: un Intro despistado rechaza.
+    fn handle_permission_key(&mut self, code: KeyCode) -> Vec<Command> {
         match code {
-            KeyCode::Char('y') if control => {
+            KeyCode::Left | KeyCode::Right => self.permission_allow = !self.permission_allow,
+            KeyCode::Enter => {
+                let is_allowed = std::mem::take(&mut self.permission_allow);
                 let id = self.request;
-                return match self.permission.take() {
-                    Some(Permission::Tool(action)) => vec![Command::RunAction { id, action }],
-                    Some(Permission::Codex(_)) => vec![Command::AnswerCodex(true)],
-                    None => vec![],
+                return match (self.permission.take(), is_allowed) {
+                    (Some(Permission::Codex(_)), _) => vec![Command::AnswerCodex(is_allowed)],
+                    (Some(Permission::Tool(action)), true) => {
+                        vec![Command::RunAction { id, action }]
+                    }
+                    (Some(Permission::Tool(_)), false) => self.tool_finished(
+                        "El usuario ha rechazado esta acción. No la repitas: propón otra cosa o pregunta."
+                            .into(),
+                    ),
+                    (None, _) => vec![],
                 };
-            }
-            KeyCode::Char('x') if control => {
-                if let Some(Permission::Codex(_)) = self.permission.take() {
-                    return vec![Command::AnswerCodex(false)];
-                }
-                return self.tool_finished(
-                    "El usuario ha rechazado esta acción. No la repitas: propón otra cosa o pregunta."
-                        .into(),
-                );
             }
             KeyCode::Esc => return self.cancel(),
             KeyCode::Up => self.permission_scroll = self.permission_scroll.saturating_sub(1),
@@ -540,6 +623,7 @@ impl App {
     }
 
     fn handle_settings_key(&mut self, code: KeyCode, control: bool) -> Vec<Command> {
+        let armed = std::mem::take(&mut self.key_delete_armed);
         let provider = self.settings_provider;
         let last = Provider::ALL.len() - 1;
         match code {
@@ -567,11 +651,17 @@ impl App {
                 self.notice = Some("Comprobando la clave…".into());
                 return vec![Command::SaveKey(provider, key)];
             }
-            KeyCode::Char('d') if control => return vec![Command::DeleteKey(provider)],
-            KeyCode::Char('u') if control && self.state.lock.is_some() => {
-                self.state.lock = None;
-                self.notice = Some("OpenRouter desbloqueado.".into());
-                return vec![self.save_state()];
+            KeyCode::Delete if self.key_input.text().is_empty() => {
+                if armed {
+                    return vec![Command::DeleteKey(provider)];
+                }
+                if self.has_key(provider) {
+                    self.key_delete_armed = true;
+                    self.notice = Some(format!(
+                        "Pulsa Supr otra vez para borrar la clave de {}.",
+                        provider.name()
+                    ));
+                }
             }
             _ => edit(&mut self.key_input, code, control),
         }
@@ -631,19 +721,17 @@ impl App {
         self.save_state()
     }
 
-    fn use_suggestion(&mut self) -> Vec<Command> {
-        if self.is_busy() {
+    /// Repite la última pregunta sin respuesta con el modelo propuesto.
+    fn retry(&mut self) -> Vec<Command> {
+        if !self.can_resume() {
+            self.notice = Some("No hay ninguna pregunta pendiente de respuesta.".into());
             return vec![];
         }
-        let Some((provider, model)) = self.suggestion.take() else {
-            return vec![];
-        };
-        let mut commands = vec![self.select(provider, model)];
-        commands.extend(if self.can_resume() {
-            self.resume()
-        } else {
-            self.send()
-        });
+        let mut commands = vec![];
+        if let Some((provider, model)) = self.suggestion.take() {
+            commands.push(self.select(provider, model));
+        }
+        commands.extend(self.resume());
         commands
     }
 
@@ -699,7 +787,7 @@ impl App {
             return false;
         }
         if self.state.model.is_none() {
-            self.notice = Some("Elige un modelo con Ctrl+O.".into());
+            self.notice = Some("Elige un modelo con /model.".into());
             return false;
         }
         true
@@ -753,6 +841,7 @@ impl App {
             Outcome::Result(text) => self.tool_finished(text),
             Outcome::NeedsPermission(action) => {
                 self.permission = Some(Permission::Tool(action));
+                self.permission_allow = false;
                 self.permission_scroll = 0;
                 vec![]
             }
@@ -871,6 +960,7 @@ impl App {
             }
             StreamEvent::Approval(approval) => {
                 self.permission = Some(Permission::Codex(approval));
+                self.permission_allow = false;
                 self.permission_scroll = 0;
                 vec![]
             }
@@ -928,7 +1018,7 @@ impl App {
                 self.failed.push((self.state.provider, model));
             }
             if let Some((provider, id, name)) = self.alternative() {
-                message = format!("{message} Ctrl+R: probar con {name} ({}).", provider.name());
+                message = format!("{message} /retry: probar con {name} ({}).", provider.name());
                 self.suggestion = Some((provider, id));
             }
         }
@@ -959,20 +1049,8 @@ impl App {
             Some(entry) if !entry.message.content.is_empty() => entry.note = Some(error),
             _ => {
                 self.entries.pop();
-                let after_tool = self
-                    .entries
-                    .last()
-                    .is_some_and(|entry| entry.message.role == Role::Tool);
-                if after_tool {
-                    self.notice = Some(format!("{error} Intro: continuar donde iba."));
-                    return;
-                }
-                if let Some(question) = self.entries.pop()
-                    && self.input.text().is_empty()
-                {
-                    self.input.set(question.message.content);
-                }
-                self.notice = Some(error);
+                // La pregunta sigue en la charla para poder repetirla.
+                self.notice = Some(format!("{error} Intro: reintentar."));
             }
         }
     }
@@ -1019,7 +1097,7 @@ impl App {
         }
         if let Some(old) = selected.filter(|_| is_current) {
             self.notice = Some(format!(
-                "{old} ya no está disponible gratis. Revisa el modelo (Ctrl+O)."
+                "{old} ya no está disponible gratis. Revisa el modelo con /model."
             ));
         }
         self.state.provider = provider;
@@ -1144,6 +1222,16 @@ mod tests {
         }
     }
 
+    fn slash(app: &mut App, command: &str) -> Vec<Command> {
+        write(app, command);
+        press(app, KeyCode::Enter)
+    }
+
+    fn allow(app: &mut App) -> Vec<Command> {
+        press(app, KeyCode::Right);
+        press(app, KeyCode::Enter)
+    }
+
     fn ask(app: &mut App) -> u64 {
         write(app, "hola");
         match press(app, KeyCode::Enter).pop() {
@@ -1248,7 +1336,7 @@ mod tests {
     }
 
     #[test]
-    fn failure_without_text_returns_the_question() {
+    fn failure_without_text_keeps_the_question_to_retry() {
         let mut app = ready();
         let id = ask(&mut app);
         stream(
@@ -1256,9 +1344,13 @@ mod tests {
             id,
             StreamEvent::Failed(String::from("[429]").into()),
         );
-        assert!(app.entries.is_empty() && !app.is_busy());
-        assert_eq!(app.input.text(), "hola");
-        assert_eq!(app.notice.as_deref(), Some("[429]"));
+        assert!(app.entries.len() == 1 && !app.is_busy());
+        assert_eq!(app.notice.as_deref(), Some("[429] Intro: reintentar."));
+        let commands = press(&mut app, KeyCode::Enter);
+        assert!(matches!(
+            &commands[..],
+            [Command::Send { messages, .. }] if messages.len() == 1
+        ));
     }
 
     #[test]
@@ -1284,8 +1376,8 @@ mod tests {
 
         write(&mut app, "otra");
         assert!(press(&mut app, KeyCode::Enter).is_empty());
-        press(&mut app, KeyCode::F(3));
-        press_with(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        app.input.take();
+        slash(&mut app, "/unlock");
         assert!(app.state.lock.is_none());
     }
 
@@ -1320,7 +1412,7 @@ mod tests {
     #[test]
     fn model_that_stops_being_free_is_replaced() {
         let mut app = ready();
-        press_with(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
+        slash(&mut app, "/model");
         press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Enter);
@@ -1360,9 +1452,9 @@ mod tests {
         let id = ask(&mut app);
         busy(&mut app, id);
         assert_eq!(app.state.provider, OPEN);
-        assert!(app.notice.as_deref().unwrap().contains("Ctrl+R"));
+        assert!(app.notice.as_deref().unwrap().contains("/retry"));
 
-        let commands = press_with(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL);
+        let commands = slash(&mut app, "/retry");
         assert_eq!(app.state.provider, Provider::Groq);
         assert!(matches!(
             &commands[1],
@@ -1377,7 +1469,7 @@ mod tests {
         ask(&mut app);
         press(&mut app, KeyCode::Esc);
         assert!(app.notice.as_deref().unwrap().contains("g/1"));
-        assert_eq!(app.input.text(), "hola");
+        assert!(app.can_resume());
     }
 
     #[test]
@@ -1385,12 +1477,12 @@ mod tests {
         let mut app = ready();
         let id = ask(&mut app);
         busy(&mut app, id);
-        let commands = press_with(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL);
+        let commands = slash(&mut app, "/retry");
         let Some(Command::Send { id, .. }) = commands.last() else {
             panic!("se esperaba un envío");
         };
         busy(&mut app, *id);
-        assert_eq!(app.notice.as_deref(), Some("[429]"));
+        assert_eq!(app.notice.as_deref(), Some("[429] Intro: reintentar."));
     }
 
     #[test]
@@ -1418,7 +1510,7 @@ mod tests {
 
     /// Pregunta en modo agente y recibe las peticiones de herramientas.
     fn agent_with_calls(app: &mut App, count: usize) -> Vec<Command> {
-        press_with(app, KeyCode::Char('g'), KeyModifiers::CONTROL);
+        slash(app, "/agent");
         let id = ask(app);
         let calls = (0..count)
             .map(|n| ToolCall::new(&n.to_string(), "run_command", "{}"))
@@ -1443,12 +1535,12 @@ mod tests {
         assert!(matches!(commands[..], [_, Command::PrepareTool { .. }]));
         assert!(outcome(&mut app, needs_permission()).is_empty());
 
-        // Escribir o pulsar Intro no concede el permiso.
-        for code in [KeyCode::Enter, KeyCode::Char('y'), KeyCode::Char('s')] {
+        // Escribir o moverse por los botones no concede el permiso.
+        for code in [KeyCode::Right, KeyCode::Left, KeyCode::Char('y')] {
             assert!(press(&mut app, code).is_empty());
             assert!(app.permission.is_some());
         }
-        let commands = press_with(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
+        let commands = allow(&mut app);
         assert!(matches!(commands[..], [Command::RunAction { .. }]));
         let commands = outcome(&mut app, Outcome::Result("bien".into()));
         assert!(matches!(
@@ -1457,7 +1549,7 @@ mod tests {
         ));
 
         outcome(&mut app, needs_permission());
-        let commands = press_with(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        let commands = press(&mut app, KeyCode::Enter);
         let [
             Command::Send {
                 messages, tools, ..
@@ -1474,7 +1566,7 @@ mod tests {
 
     #[test]
     fn codex_permissions_go_back_to_codex() {
-        for (key, answer) in [('y', true), ('x', false)] {
+        for answer in [true, false] {
             let mut app = ready();
             let id = ask(&mut app);
             let approval = codex::Approval::Run {
@@ -1482,8 +1574,11 @@ mod tests {
                 reason: None,
             };
             stream(&mut app, id, StreamEvent::Approval(approval.clone()));
-            assert!(press(&mut app, KeyCode::Enter).is_empty());
-            let commands = press_with(&mut app, KeyCode::Char(key), KeyModifiers::CONTROL);
+            let commands = if answer {
+                allow(&mut app)
+            } else {
+                press(&mut app, KeyCode::Enter)
+            };
             assert_eq!(commands, [Command::AnswerCodex(answer)]);
             assert!(app.permission.is_none() && app.is_busy());
 
@@ -1518,7 +1613,7 @@ mod tests {
     #[test]
     fn stopping_just_as_calls_arrive_leaves_nothing_pending() {
         let mut app = ready();
-        press_with(&mut app, KeyCode::Char('g'), KeyModifiers::CONTROL);
+        slash(&mut app, "/agent");
         let id = ask(&mut app);
         let calls = vec![ToolCall::new("1", "list_files", "{}")];
         stream(&mut app, id, StreamEvent::ToolCalls(calls));
@@ -1534,7 +1629,7 @@ mod tests {
         let id = app.request;
         busy(&mut app, id);
         assert_eq!(app.entries.len(), 3);
-        let commands = press_with(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL);
+        let commands = slash(&mut app, "/retry");
         assert!(matches!(commands[..], [_, Command::Send { .. }]));
         assert_eq!(app.state.model.as_deref(), Some("c/d:free"));
     }
@@ -1554,7 +1649,7 @@ mod tests {
         let mut app = ready();
         agent_with_calls(&mut app, 1);
         press(&mut app, KeyCode::Esc);
-        press_with(&mut app, KeyCode::Char('g'), KeyModifiers::CONTROL);
+        slash(&mut app, "/agent");
         write(&mut app, "otra");
         let commands = press(&mut app, KeyCode::Enter);
         assert!(matches!(
@@ -1603,7 +1698,7 @@ mod tests {
             ids.push(id.clone());
         }
         assert_eq!(ids[0], ids[1]);
-        press_with(&mut app, KeyCode::Char('n'), KeyModifiers::CONTROL);
+        slash(&mut app, "/new");
         assert!(app.chat_id.is_none() && app.save_chat().is_none());
     }
 
@@ -1663,12 +1758,46 @@ mod tests {
         let mut app = ready();
         app.chats = vec![summary("1"), summary("2")];
         app.tab = Tab::Chats;
-        let delete = |app: &mut App| press_with(app, KeyCode::Char('d'), KeyModifiers::CONTROL);
+        let delete = |app: &mut App| press(app, KeyCode::Delete);
         assert!(delete(&mut app).is_empty());
         press(&mut app, KeyCode::Down);
         assert!(delete(&mut app).is_empty());
         let commands = delete(&mut app);
         assert_eq!(commands[0], Command::DeleteChat("2".into()));
+    }
+
+    #[test]
+    fn slash_menu_filters_completes_and_runs() {
+        let mut app = ready();
+        write(&mut app, "/");
+        assert_eq!(app.menu().len(), commands::ALL.len());
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Tab);
+        assert_eq!((app.input.text(), app.tab), ("/agent", Tab::Chat));
+        press(&mut app, KeyCode::Enter);
+        assert!(app.agent && app.input.text().is_empty());
+
+        assert_eq!(slash(&mut app, "/chats"), [Command::ListChats]);
+        assert_eq!(app.tab, Tab::Chats);
+        app.tab = Tab::Chat;
+        slash(&mut app, "/nada");
+        assert_eq!(app.input.text(), "/nada");
+        press(&mut app, KeyCode::Esc);
+        app.input.take();
+        slash(&mut app, "/salir");
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn deleting_a_key_needs_two_presses_in_a_row() {
+        let mut app = ready();
+        app.tab = Tab::Settings;
+        assert!(press(&mut app, KeyCode::Delete).is_empty());
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Up);
+        assert!(press(&mut app, KeyCode::Delete).is_empty());
+        let commands = press(&mut app, KeyCode::Delete);
+        assert_eq!(commands, [Command::DeleteKey(OPEN)]);
     }
 
     #[test]
