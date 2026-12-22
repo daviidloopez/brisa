@@ -2,7 +2,7 @@
 
 App de terminal ligera, escrita en Rust, para usar varias IAs gratuitas desde un mismo sitio.
 
-> En desarrollo. De momento permite chatear con modelos gratuitos de OpenRouter, NVIDIA y Groq, usar tu cuenta de ChatGPT con Codex, y trabajar en tus archivos con un agente.
+> **Fase beta.** Ya se puede usar a diario, pero puede tener fallos y cambiar entre versiones. Permite chatear con modelos gratuitos de OpenRouter, NVIDIA y Groq, usar tu cuenta de ChatGPT con Codex, y trabajar en tus archivos con un agente.
 
 ## Objetivos
 
@@ -79,10 +79,16 @@ Brisa habla con el programa oficial y no lee tu sesión. Lo abre al preguntar y 
 
 - En OpenRouter solo aparecen modelos `:free` cuyos precios constan todos como cero. Los datos dudosos cuentan como de pago.
 - El precio se vuelve a comprobar antes de cada mensaje, y cada petición lleva un precio máximo de cero.
-- Si una respuesta indica algún coste, o sube el gasto de la clave, OpenRouter queda bloqueado hasta que lo desbloquees en Ajustes.
+- Si una respuesta indica algún coste, o sube el gasto de la clave, OpenRouter queda bloqueado hasta que lo desbloquees con `/unlock`.
 - NVIDIA y Groq no publican precios en su catálogo: Brisa solo admite una lista cerrada de modelos y no puede ver si cobran. Son gratis mientras la cuenta no tenga método de pago.
 - Brisa nunca cambia de modelo por su cuenta: solo lo propone.
 - La protección más fuerte es no tener saldo, tarjeta ni recarga automática en la cuenta.
+
+## Problemas conocidos
+
+- **NVIDIA** a veces acepta la clave pero no llega a responder. Es un problema del que [informan más usuarios](https://forums.developer.nvidia.com/t/free-personal-account-v1-models-works-but-v1-chat-completions-hangs-indefinitely-request-to-enable-public-api-endpoints/393229) de su servicio. Tras 60 segundos, Brisa se rinde y propone otro modelo.
+- Los modelos gratuitos de OpenRouter se saturan a ratos y su lista cambia sin aviso.
+- El antivirus puede retener cada versión nueva unas horas para analizarla.
 
 ## Créditos
 
