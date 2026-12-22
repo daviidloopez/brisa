@@ -2,7 +2,7 @@
 
 App de terminal ligera, escrita en Rust, para usar varias IAs gratuitas desde un mismo sitio.
 
-> En desarrollo. De momento permite chatear con modelos gratuitos de OpenRouter, NVIDIA y Groq, y trabajar en tus archivos con un agente.
+> En desarrollo. De momento permite chatear con modelos gratuitos de OpenRouter, NVIDIA y Groq, usar tu cuenta de ChatGPT con Codex, y trabajar en tus archivos con un agente.
 
 ## Objetivos
 
@@ -51,10 +51,20 @@ Para compilarla tú, con [Rust](https://rustup.rs): `cargo run --release`.
 
 Con `Ctrl+G`, la IA puede trabajar en la carpeta donde abriste Brisa, o en la que indiques al abrirla.
 
+- Con Codex los permisos son los mismos, pero usa sus propias herramientas y pide permiso también para buscar.
 - **Sin preguntar:** listar, leer y buscar en los archivos del proyecto. Lo que lee se envía a la IA que hayas elegido.
 - **Con tu permiso, una a una:** cambiar archivos, ejecutar comandos de PowerShell y leer archivos que suelen tener secretos, como `.env`.
 - Los cambios de archivos no pueden salir del proyecto ni tocar `.git`. Un comando que permitas sí puede hacerlo: léelo antes.
 - Se detiene cada 20 pasos para no agotar el cupo gratuito.
+
+## Codex con tu cuenta de ChatGPT
+
+Funciona también con el plan gratuito, que tiene menos cupo. No necesita clave:
+
+1. Instala [Codex](https://openai.com/codex) y ejecuta `codex login`.
+2. En Brisa, pulsa `Ctrl+O` y elige **Codex**.
+
+Brisa habla con el programa oficial y no lee tu sesión. Lo abre al preguntar y lo cierra al terminar; mientras tanto, Codex usa su propia memoria (unos 90 MB). Se bloquea si Codex está configurado con una clave de pago o si la cuenta tiene créditos que podrían gastarse.
 
 ## Protección contra pagos
 
